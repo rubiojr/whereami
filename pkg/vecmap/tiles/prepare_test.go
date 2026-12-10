@@ -473,6 +473,12 @@ func TestOneLayerPastTheLimit(t *testing.T) {
 	assert.Equal(t, at(placement.MaxSymbols-4), p.symbols[len(p.symbols)-1].Anchor)
 	assert.Equal(t, []mvt.LayerLimits{{Name: "many", LimitSummary: mvt.LimitSummary{Skipped: 3, LastFeatureIndex: -1, Last: placement.ErrSymbolLimit}}}, p.Limits(),
 		"3 of those evaluated; more weren't")
+
+	// Alone, it keeps every candidate evaluated, and still lost some.
+	p, err = Prepare(layerPBF("labels", features...), layers[1:], PrepareOptions{Tile: testTile, Zoom: 3})
+	require.NoError(t, err)
+	require.Len(t, p.symbols, placement.MaxSymbols)
+	assert.Equal(t, []mvt.LayerLimits{{Name: "many", LimitSummary: mvt.LimitSummary{LastFeatureIndex: -1, Last: placement.ErrSymbolLimit}}}, p.Limits())
 }
 
 func TestFairShares(t *testing.T) {

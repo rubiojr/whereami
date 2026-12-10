@@ -148,7 +148,7 @@ func TestTextKeepsOnlyCompleteAtlases(t *testing.T) {
 }
 
 func TestSameGlyphs(t *testing.T) {
-	a, b := glyph.Key{FontStack: "Test", ID: 'A'}, glyph.Key{FontStack: "Test", ID: 'B'}
+	a, b, c := glyph.Key{FontStack: "Test", ID: 'A'}, glyph.Key{FontStack: "Test", ID: 'B'}, glyph.Key{FontStack: "Test", ID: 'C'}
 	positioned := func(keys ...glyph.Key) *glyph.PreparedLayout {
 		layout := &glyph.PreparedLayout{}
 		for _, key := range keys {
@@ -177,6 +177,7 @@ func TestSameGlyphs(t *testing.T) {
 		{"laid out", nil, []*glyph.PreparedLayout{positioned(a)}, atlas(a), true},
 		{"a glyph comes", taken, []*glyph.PreparedLayout{positioned(b)}, atlas(a), false},
 		{"a glyph goes", taken, nil, atlas(a, b), false},
+		{"one comes as another goes", taken, []*glyph.PreparedLayout{positioned(c)}, atlas(a, b), false},
 		{"nothing", nil, nil, atlas(a), false},
 	} {
 		assert.Equal(t, test.same, sameGlyphs(test.taken, test.fresh, test.atlas), test.name)
