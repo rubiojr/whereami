@@ -27,14 +27,17 @@ func requireReuseMatchesFull(t *testing.T, data []byte, layers []style.CompiledL
 	borrowed := make([]bool, len(zooms))
 	for i, zoom := range zooms {
 		options.Zoom = zoom
+		assets := assets(zoom)
 		full, err := PrepareSource(source, layers, options)
 		require.NoError(t, err)
-		want, err := full.BuildOwned(assets(zoom), 1<<30)
+		want, err := full.BuildOwned(assets, 1<<30)
 		require.NoError(t, err)
 		reused, err := PrepareSourceReusing(source, layers, options, base)
 		require.NoError(t, err)
-		got, err := reused.BuildOwned(assets(zoom), 1<<30)
+		text := textValues(base.origin.text)
+		got, err := reused.BuildOwned(assets, 1<<30)
 		require.NoError(t, err)
+		require.Equal(t, text, textValues(base.origin.text), "the build leaves the base's text as it was, zoom %g", zoom)
 		require.Equal(t, want.Fragment.Scene, got.Fragment.Scene, "zoom %g", zoom)
 		require.Equal(t, want.Fragment.Draws, got.Fragment.Draws, "zoom %g", zoom)
 		require.Equal(t, want.Fragment.Symbols, got.Fragment.Symbols, "zoom %g", zoom)
@@ -67,8 +70,28 @@ func residentOptions(indexed, compact, dashes bool) PrepareOptions {
 	return PrepareOptions{Tile: testTile, Indexed: indexed, ResidentGeometry: true, ResidentSymbols: true, ResidentDashes: dashes, CompactVertices: compact}
 }
 
-func constantAssets(Assets) func(float64) Assets {
-	return func(float64) Assets { return prepareAssets() }
+// constantAssets is one snapshot of prepareAssets, as a producer passes it.
+func constantAssets() func(float64) Assets {
+	assets := prepareAssets()
+	return func(float64) Assets { return assets }
+}
+
+// textValues copies the layouts and atlas of text, which builds borrowing
+// it must leave as they are.
+func textValues(text *laidText) map[any]any {
+	if text == nil {
+		return nil
+	}
+	values := map[any]any{}
+	for request, layout := range text.layouts {
+		if layout != nil {
+			values[request] = *layout
+		}
+	}
+	if text.atlas != nil {
+		values["atlas"] = *text.atlas
+	}
+	return values
 }
 
 func TestReuseStableMatchesFullBuild(t *testing.T) {
@@ -80,7 +103,7 @@ func TestReuseStableMatchesFullBuild(t *testing.T) {
 					options := residentOptions(indexed, compact, dashes)
 					options.PackedVertices = packed
 					options.PackedSymbols, options.ShortIndices = packed, indexed && packed
-					borrowed := requireReuseMatchesFull(t, residentPBF(), residentStyle(t), options, zooms, constantAssets(Assets{}))
+					borrowed := requireReuseMatchesFull(t, residentPBF(), residentStyle(t), options, zooms, constantAssets())
 					assert.Equal(t, []bool{false, true, true, true, true, true, true}, borrowed, "indexed %t compact %t dashes %t packed %t", indexed, compact, dashes, packed)
 				}
 			}
@@ -137,7 +160,7 @@ func TestReuseStableFallsBackWhenStableGeometryChanges(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			assets := test.assets
 			if assets == nil {
-				assets = constantAssets(Assets{})
+				assets = constantAssets()
 			}
 			for _, indexed := range []bool{false, true} {
 				borrowed := requireReuseMatchesFull(t, residentPBF(), styleWith(t, test.layer), residentOptions(indexed, true, true), zooms, assets)

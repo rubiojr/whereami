@@ -61,6 +61,9 @@ func (f *Fragment) RetainedBytes() uint64 {
 		return 0
 	}
 	n := uint64(unsafe.Sizeof(*f)) + sceneBytes(f.Scene) + arrayBytes(f.Draws) + arrayBytes(f.Symbols) + f.stable.plan.RetainedBytes()
+	if f.stable.text != nil {
+		n += f.stable.text.bytes
+	}
 	for _, v := range f.Symbols {
 		n += symbolStrings(v.Candidate)
 	}

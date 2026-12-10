@@ -110,6 +110,9 @@ type Prepared struct {
 	// from, and source what a build prepares in full if borrowing fails.
 	base   *StableBase
 	source *Source
+	// lastText is the text of the base's build, which builds lay out again
+	// only where it differs.
+	lastText *laidText
 }
 
 // Assets supplies already decoded immutable font maps (which may merge multiple
@@ -160,6 +163,7 @@ type stableOrigin struct {
 	source  uint64
 	layers  []style.CompiledLayer
 	options PrepareOptions // without Zoom
+	text    *laidText      // what the build laid out
 }
 
 // StableBase is a built fragment's StableMesh with the plan and inputs it was
@@ -229,6 +233,14 @@ func PrepareSource(source *Source, layers []style.CompiledLayer, options Prepare
 // newly present or missing prepares in full again. base's mesh must stay
 // unmodified.
 func PrepareSourceReusing(source *Source, layers []style.CompiledLayer, options PrepareOptions, base StableBase) (*Prepared, error) {
+	p, err := prepareReusing(source, layers, options, base)
+	if p != nil {
+		p.lastText = base.origin.text // text depends on neither source nor layers
+	}
+	return p, err
+}
+
+func prepareReusing(source *Source, layers []style.CompiledLayer, options PrepareOptions, base StableBase) (*Prepared, error) {
 	if !base.matches(source, layers, options) {
 		return PrepareSource(source, layers, options)
 	}
@@ -330,7 +342,9 @@ func (p *Prepared) Build(assets Assets) (*BuildResult, error) {
 // but owns compact sprite pixel buffers instead of borrowing asset backing. Glyph
 // atlas RGBA is already owned and is not copied again. maximumTextureBytes bounds
 // aggregate output RGBA before sprite copies (positive, at most 1 GiB). This lets
-// producers drop obsolete asset snapshots while retaining immutable fragments.
+// producers drop obsolete asset snapshots while retaining immutable fragments,
+// but with ResidentGeometry, a fragment keeps its text layouts, which borrow
+// glyph bitmaps from the fonts.
 func (p *Prepared) BuildOwned(assets Assets, maximumTextureBytes uint64) (*BuildResult, error) {
 	if maximumTextureBytes == 0 || maximumTextureBytes > 1<<30 {
 		return nil, ErrLimit
@@ -342,19 +356,7 @@ func (p *Prepared) build(assets Assets, maximumTextureBytes uint64) (*BuildResul
 	if p == nil || !p.valid {
 		return nil, ErrInput
 	}
-	layouts, missing, err := compiler.PrepareTextLayouts(p.TextRequests(), assets.Fonts)
-	if err != nil {
-		return nil, err
-	}
-	atlas, _, err := glyph.BuildRetainedAtlas(glyph.LayoutGlyphs(layouts), nil)
-	if err != nil {
-		return nil, err
-	}
-	prepare := glyph.PrepareLayouts[int]
-	if p.options.ResidentSymbols {
-		prepare = glyph.PrepareUnitLayouts[int]
-	}
-	renderable, err := prepare(layouts, atlas, p.options.Indexed)
+	layouts, renderable, atlas, missing, text, err := p.text(assets, p.lastText)
 	if err != nil {
 		return nil, err
 	}
@@ -395,6 +397,7 @@ func (p *Prepared) build(assets Assets, maximumTextureBytes uint64) (*BuildResul
 		if err != nil {
 			return nil, err
 		}
+		full.lastText = text // the same candidates
 		return full.build(assets, maximumTextureBytes)
 	}
 	if err != nil {
@@ -420,6 +423,7 @@ func (p *Prepared) build(assets Assets, maximumTextureBytes uint64) (*BuildResul
 	if p.plan != nil {
 		fragment.stable = p.origin
 		fragment.stable.plan = packing.StablePlan(p.plan)
+		fragment.stable.text = text
 	}
 	return &BuildResult{Fragment: fragment, MissingFonts: missing, Limits: p.Limits(), Borrowed: p.base != nil}, nil
 }

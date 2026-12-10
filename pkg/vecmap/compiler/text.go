@@ -88,6 +88,16 @@ func DecodeFontRanges(ranges map[string][]byte, start uint32) (map[string]map[ui
 // geometry.ErrGeometryLimit. Iterator code/work between yields is caller-owned.
 // Nil input produces empty owned results. Inputs and iterator are not retained.
 func PrepareTextLayouts[K comparable](requests iter.Seq2[K, TextRequest], fonts map[string]map[uint32]glyph.Glyph) (map[K]*glyph.PreparedLayout, []string, error) {
+	layouts, missing, _, err := PrepareTextLayoutsReusing(requests, fonts, nil)
+	return layouts, missing, err
+}
+
+// PrepareTextLayoutsReusing is PrepareTextLayouts taking the layout of each
+// request that last holds instead of laying its text out again. last must
+// come from a call with the same fonts; its layouts are shared, not copied,
+// and must stay unchanged. It also returns this call's layouts by request,
+// nil where text has none, for a later call to reuse.
+func PrepareTextLayoutsReusing[K comparable](requests iter.Seq2[K, TextRequest], fonts map[string]map[uint32]glyph.Glyph, last map[TextRequest]*glyph.PreparedLayout) (map[K]*glyph.PreparedLayout, []string, map[TextRequest]*glyph.PreparedLayout, error) {
 	layouts := make(map[K]*glyph.PreparedLayout)
 	missing := make(map[string]struct{})
 	// Identical requests, such as a road name at each of its anchors, share one
@@ -98,17 +108,25 @@ func PrepareTextLayouts[K comparable](requests iter.Seq2[K, TextRequest], fonts 
 		for key, request := range requests {
 			count++
 			if count > glyph.MaxPreparedLayouts {
-				return nil, nil, geometry.ErrGeometryLimit
+				return nil, nil, nil, geometry.ErrGeometryLimit
 			}
 			if request.Text == "" {
 				continue
 			}
 			layout, done := laidOut[request]
 			if !done {
-				if available := fonts[request.FontStack]; TextComplete(request.Text, available) {
-					layout = request.Layout(available)
-				} else {
-					missing[request.FontStack] = struct{}{}
+				available := fonts[request.FontStack]
+				var reused bool
+				if layout, reused = last[request]; !reused || layout == nil {
+					// Text without a layout is checked again: rare, and it
+					// tells missing fonts from text that failed layout.
+					if TextComplete(request.Text, available) {
+						if !reused {
+							layout = request.Layout(available)
+						}
+					} else {
+						missing[request.FontStack] = struct{}{}
+					}
 				}
 				laidOut[request] = layout
 			}
@@ -117,7 +135,7 @@ func PrepareTextLayouts[K comparable](requests iter.Seq2[K, TextRequest], fonts 
 			}
 		}
 	}
-	return layouts, sortedKeys(missing), nil
+	return layouts, sortedKeys(missing), laidOut, nil
 }
 
 // TextComplete checks the existing SDF eligibility subset and original-text glyph

@@ -95,7 +95,7 @@ All Prepare/Build errors return nil output, including errors after earlier layer
 or packing calls. A valid empty tile succeeds with an empty scene. Repeated asset
 builds own independent output metadata/geometry and converted glyph RGBA; sprite
 pixels remain immutable borrows. Font maps and layout scratch are not retained by
-the built fragment. Style zoom, visibility and paint are frozen at Prepare; prepare
+the built fragment, except as below with `ResidentGeometry`. Style zoom, visibility and paint are frozen at Prepare; prepare
 again when the producer's style-zoom/epoch changes.
 
 `Decode(data, indexed)` returns the decoded `Source`: features with triangulated
@@ -128,6 +128,14 @@ options apart from `Zoom`, it evaluates the style and borrows that fragment's
 finds a pattern sprite newly present or missing prepares and builds in full.
 Output is identical to `PrepareSource` either way. Every sixteenth step of the
 pinned Liberty tile from 8.5 to 9.44, at Coarser 0 and 1, borrows.
+
+A fragment built with `ResidentGeometry` also keeps its text: layouts by request,
+their meshes and the glyph atlas, borrowing glyph bitmaps from the fonts. A build
+from `PrepareSourceReusing` with the same fonts map lays out only the text the
+base's build didn't, and with the same glyphs keeps the atlas and the meshes too.
+Text depends on neither the source nor the layers, so this holds even when the
+stable mesh can't be borrowed. On real Liberty tiles at z14, quarter style zoom
+steps build 28% faster, and fragments charge 37% more bytes.
 
 `PrepareOptions.ResidentSymbols` does the same for icons and text. Quads are packed
 at a base size in `compiler.SymbolMesh` (local ID 3) and the evaluated icon or text

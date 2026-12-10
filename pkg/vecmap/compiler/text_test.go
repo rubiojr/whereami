@@ -187,3 +187,37 @@ func TestPrepareTextLayoutsSharesIdenticalRequests(t *testing.T) {
 		assert.Equal(t, want, layouts[i].TextLayout, i)
 	}
 }
+
+func TestPrepareTextLayoutsReusingTakesTheLastLayouts(t *testing.T) {
+	fonts := map[string]map[uint32]glyph.Glyph{"good": textFont()}
+	invalid := textRequest("A", "good")
+	invalid.Options.TextSize = -1
+	first := []TextRequest{textRequest("A", "good"), textRequest("B", "good"), invalid, textRequest("A A", "good"), textRequest("", "good")}
+	_, missing, last, err := PrepareTextLayoutsReusing(slices.All(first), fonts, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"good"}, missing)
+	require.Len(t, last, 4, "empty text is no request")
+	assert.Nil(t, last[first[1]], "missing glyphs")
+	assert.Nil(t, last[invalid], "failed layout")
+	// A layout of the last call is taken as it is, and text without one is
+	// told missing or failed as before.
+	larger := textRequest("A", "good")
+	larger.Options.TextSize = 30
+	second := []TextRequest{textRequest("A", "good"), larger, textRequest("B", "good"), invalid, textRequest("A", "good")}
+	layouts, missing, laid, err := PrepareTextLayoutsReusing(slices.All(second), fonts, last)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"good"}, missing)
+	assert.Same(t, last[second[0]], layouts[0])
+	assert.Same(t, layouts[0], layouts[4])
+	want, ok := glyph.LayoutText("A", "good", fonts["good"], larger.Options)
+	require.True(t, ok)
+	assert.Equal(t, want, layouts[1].TextLayout)
+	assert.Len(t, layouts, 3)
+	assert.Equal(t, map[TextRequest]*glyph.PreparedLayout{second[0]: layouts[0], larger: layouts[1], second[2]: nil, invalid: nil}, laid,
+		"this call's requests, not the last's")
+	// The same as laying everything out again.
+	fresh, freshMissing, err := PrepareTextLayouts(slices.All(second), fonts)
+	require.NoError(t, err)
+	assert.Equal(t, fresh, layouts)
+	assert.Equal(t, freshMissing, missing)
+}

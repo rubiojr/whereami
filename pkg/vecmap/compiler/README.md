@@ -152,6 +152,11 @@ fixture's **SDF-only** policy:
   successful layout; skipped requests do not erase it. Layout buffers are owned,
   while glyph bitmap bytes are immutable borrows from the supplied font maps.
 
+`PrepareTextLayoutsReusing` does the same, taking the layout of each request that
+an earlier call with the same fonts laid out, and returns this call's layouts by
+request for the next call. Shared layouts must stay unchanged. Output is the same
+as `PrepareTextLayouts`.
+
 The parent iterator yields value requests using original tile/candidate keys. The
 fixture still calls its loader once, after tile compilation, then invokes these
 shared helpers. Single-pass preparation and local file/cache policy are preserved.
