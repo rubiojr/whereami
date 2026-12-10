@@ -7,9 +7,14 @@ const MaxPreparedLayouts = 10_000
 // PreparedLayout combines metric layout with its atlas-dependent mesh. Build it
 // privately, then treat it and all reachable buffers as immutable after publication.
 // Metric glyph bitmaps remain borrowed, as in TextLayout.
+//
+// A layout kept with its mesh can drop Glyphs, which copy each glyph's metrics,
+// and keep in Drawn the IDs of the glyphs its mesh draws, in its font stack. It
+// draws and collides as before, but can't be meshed again.
 type PreparedLayout struct {
 	TextLayout
 	LayoutMesh
+	Drawn []uint32
 }
 
 // PrepareLayouts attaches new meshes in place and returns an owned map containing

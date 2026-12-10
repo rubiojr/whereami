@@ -229,6 +229,13 @@ positioned glyph buffers.
   This preserves the previous in-place preparation policy rather than promising
   transactional input rollback. No partial map is published on error.
 
+A layout kept with its mesh can drop `Glyphs`, which copy each glyph's metrics,
+and keep in `Drawn` the IDs of the glyphs its mesh draws, in its font stack. It
+draws and collides as before but can't be meshed again. `RetextureLayoutMesh`
+moves such a mesh to another atlas holding its glyphs, giving the mesh
+`BuildLayoutMesh` builds for it: quads take their size from their glyph, so only
+texture coordinates change.
+
 `LayoutGlyphs[K comparable]` collects drawable glyphs into an owned map, copying
 metrics and borrowing immutable bitmap slices. It skips nil layouts and bitmap-free
 glyphs. Repeated keys must have identical glyph values; conflicting values follow

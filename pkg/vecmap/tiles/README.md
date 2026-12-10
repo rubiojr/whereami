@@ -129,13 +129,15 @@ finds a pattern sprite newly present or missing prepares and builds in full.
 Output is identical to `PrepareSource` either way. Every sixteenth step of the
 pinned Liberty tile from 8.5 to 9.44, at Coarser 0 and 1, borrows.
 
-A fragment built with `ResidentGeometry` also keeps its text: layouts by request,
-their meshes and the glyph atlas, borrowing glyph bitmaps from the fonts. A build
-from `PrepareSourceReusing` with the same fonts map lays out only the text the
-base's build didn't, and with the same glyphs keeps the atlas and the meshes too.
-Text depends on neither the source nor the layers, so this holds even when the
-stable mesh can't be borrowed. On real Liberty tiles at z14, quarter style zoom
-steps build 28% faster, and fragments charge 37% more bytes.
+A fragment built with `ResidentGeometry` also keeps its text when its glyph atlas
+holds every glyph: layouts by request, with their meshes, and the atlas. Layouts
+keep the IDs of the glyphs they draw rather than positioned glyphs. A build from
+`PrepareSourceReusing` with the same fonts map lays out only the text the base's
+build didn't. With the same glyphs it keeps the atlas and the meshes; otherwise it
+moves the meshes to a new atlas. Text depends on neither the source nor the
+layers, so this holds even when the stable mesh can't be borrowed. On real Liberty
+tiles at z14, quarter style zoom steps build 31% faster, and fragments charge 21%
+more bytes.
 
 `PrepareOptions.ResidentSymbols` does the same for icons and text. Quads are packed
 at a base size in `compiler.SymbolMesh` (local ID 3) and the evaluated icon or text

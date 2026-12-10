@@ -445,9 +445,7 @@ func (p *Prepared) Build(assets Assets) (*BuildResult, error) {
 // but owns compact sprite pixel buffers instead of borrowing asset backing. Glyph
 // atlas RGBA is already owned and is not copied again. maximumTextureBytes bounds
 // aggregate output RGBA before sprite copies (positive, at most 1 GiB). This lets
-// producers drop obsolete asset snapshots while retaining immutable fragments,
-// but with ResidentGeometry, a fragment keeps its text layouts, which borrow
-// glyph bitmaps from the fonts.
+// producers drop obsolete asset snapshots while retaining immutable fragments.
 func (p *Prepared) BuildOwned(assets Assets, maximumTextureBytes uint64) (*BuildResult, error) {
 	if maximumTextureBytes == 0 || maximumTextureBytes > 1<<30 {
 		return nil, ErrLimit

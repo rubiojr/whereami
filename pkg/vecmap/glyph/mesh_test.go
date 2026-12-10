@@ -2,6 +2,7 @@ package glyph
 
 import (
 	"errors"
+	"maps"
 	"math"
 	"slices"
 	"testing"
@@ -179,4 +180,70 @@ func FuzzLayoutMesh(f *testing.F) {
 		require.NoError(t, err)
 		assertMeshExpansion(t, expanded, indexed)
 	})
+}
+
+// A mesh moved to another atlas is the mesh built for it.
+func TestRetextureLayoutMesh(t *testing.T) {
+	glyphs := map[Key]Glyph{}
+	var layout TextLayout
+	for i, id := range []uint32{'A', ' ', 'B'} {
+		g := bitmapGlyph(uint32(2+i), 3, 90)
+		g.ID, g.Left, g.Top, g.Advance = id, int32(i), -2, 4
+		if id == ' ' {
+			g.Bitmap, g.Width, g.Height = nil, 0, 0
+		} else {
+			glyphs[Key{FontStack: "font", ID: id}] = g
+		}
+		layout.Glyphs = append(layout.Glyphs, PositionedGlyph{Key: Key{FontStack: "font", ID: id}, Glyph: g, X: 5 * float64(i)})
+	}
+	layout.Scale = 1.5
+	from, err := BuildAtlas(glyphs)
+	require.NoError(t, err)
+	// Another glyph moves A and B in the atlas.
+	more := maps.Clone(glyphs)
+	more[Key{FontStack: "font", ID: '!'}] = bitmapGlyph(9, 9, 1)
+	to, err := BuildAtlas(more)
+	require.NoError(t, err)
+	require.NotEqual(t, from.Positions[Key{FontStack: "font", ID: 'A'}], to.Positions[Key{FontStack: "font", ID: 'A'}])
+	drawn := []uint32{'A', 'B'}
+	for _, build := range []func(*TextLayout, *Atlas, bool) (LayoutMesh, error){BuildLayoutMesh, BuildUnitLayoutMesh} {
+		for _, indexed := range []bool{false, true} {
+			mesh, err := build(&layout, from, indexed)
+			require.NoError(t, err)
+			saved := slices.Clone(append(mesh.Expanded, flatten(mesh.Vertices)...))
+			moved, err := RetextureLayoutMesh(mesh, "font", drawn, to)
+			require.NoError(t, err)
+			want, err := build(&layout, to, indexed)
+			require.NoError(t, err)
+			assert.Equal(t, want.Expanded, moved.Expanded)
+			assert.Equal(t, want.Vertices, moved.Vertices)
+			assert.Equal(t, want.Indices, moved.Indices)
+			assert.Equal(t, want.Unit, moved.Unit)
+			assert.Equal(t, cap(want.Expanded), cap(moved.Expanded))
+			assert.Equal(t, cap(want.Vertices), cap(moved.Vertices))
+			assert.Equal(t, saved, append(mesh.Expanded, flatten(mesh.Vertices)...), "the mesh is unchanged")
+
+			_, err = RetextureLayoutMesh(mesh, "font", drawn[:1], to)
+			assert.ErrorIs(t, err, ErrLayoutGeometry, "a quad per glyph")
+			_, err = RetextureLayoutMesh(mesh, "other", drawn, to)
+			assert.ErrorIs(t, err, ErrLayoutGeometry, "a glyph the atlas lacks")
+			_, err = RetextureLayoutMesh(mesh, "font", drawn, nil)
+			assert.ErrorIs(t, err, ErrLayoutGeometry)
+			bad := *to
+			bad.Positions = map[Key]Rect{{FontStack: "font", ID: 'A'}: {X: -1, Width: 1, Height: 1}, {FontStack: "font", ID: 'B'}: {}}
+			_, err = RetextureLayoutMesh(mesh, "font", drawn, &bad)
+			assert.ErrorIs(t, err, ErrLayoutGeometry)
+		}
+	}
+	empty, err := RetextureLayoutMesh(LayoutMesh{}, "font", nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, LayoutMesh{}, empty)
+}
+
+func flatten(vertices []geometry.TextVertex) []float32 {
+	var out []float32
+	for _, v := range vertices {
+		out = append(out, v.X, v.Y, v.U, v.V)
+	}
+	return out
 }

@@ -2,6 +2,7 @@ package tiles
 
 import (
 	"bytes"
+	"strings"
 	"sync"
 	"testing"
 
@@ -80,6 +81,12 @@ func TestBuildsReuseTheTextOfTheLastBuild(t *testing.T) {
 				require.NotNil(t, text.atlas)
 				assert.Equal(t, text.bytes, text.retainedBytes())
 				assert.Greater(t, built.Fragment.RetainedBytes(), text.bytes)
+				for request, layout := range text.layouts {
+					if layout != nil {
+						assert.Nil(t, layout.Glyphs, "compact")
+						assert.Len(t, layout.Drawn, len(strings.ReplaceAll(request.Text, " ", "")), "the glyphs it draws")
+					}
+				}
 				if last != nil {
 					fixed, lastFixed := layoutOf(t, text, "A A"), layoutOf(t, last, "A A")
 					sized, lastSized := layoutOf(t, text, "AA"), layoutOf(t, last, "AA")
@@ -90,12 +97,15 @@ func TestBuildsReuseTheTextOfTheLastBuild(t *testing.T) {
 						assert.Same(t, last.atlas, text.atlas, "zoom %g", zoom)
 						assert.Same(t, lastFixed, fixed, "zoom %g", zoom)
 					case 4, 3:
-						// B comes or goes: the layout is taken, with a new mesh.
+						// B comes or goes: the layout is taken, its mesh moved
+						// to a new atlas.
 						assert.NotSame(t, last.atlas, text.atlas, "zoom %g", zoom)
 						assert.NotSame(t, lastFixed, fixed, "zoom %g", zoom)
-						assert.Same(t, &lastFixed.Glyphs[0], &fixed.Glyphs[0], "zoom %g", zoom)
+						assert.Same(t, &lastFixed.Drawn[0], &fixed.Drawn[0], "zoom %g", zoom)
 					case 3.25:
-						assert.NotSame(t, &lastFixed.Glyphs[0], &fixed.Glyphs[0], "other fonts, zoom %g", zoom)
+						// Other fonts: the text is laid out again.
+						assert.NotSame(t, &lastFixed.Drawn[0], &fixed.Drawn[0], "zoom %g", zoom)
+						assert.Equal(t, lastFixed.Drawn, fixed.Drawn, "zoom %g", zoom)
 					}
 				}
 				last = text
@@ -118,7 +128,7 @@ func mustPrepare(t *testing.T, options PrepareOptions) *Prepared {
 	return p
 }
 
-// An atlas without room for every glyph is not kept: a build with fewer
+// Text whose atlas lacks room for every glyph is not kept: a build with fewer
 // glyphs would pack them all.
 func TestTextKeepsOnlyCompleteAtlases(t *testing.T) {
 	assets := textAssets()
@@ -130,21 +140,47 @@ func TestTextKeepsOnlyCompleteAtlases(t *testing.T) {
 	}
 	p := mustPrepare(t, PrepareOptions{Tile: testTile, Zoom: 4, Indexed: true, ResidentGeometry: true})
 	p.symbols[0].Text = string(text)
-	_, _, atlas, _, laid, err := p.text(assets, nil)
+	layouts, _, atlas, _, laid, err := p.text(assets, nil)
 	require.NoError(t, err)
 	require.NotNil(t, atlas)
-	assert.Less(t, len(atlas.Positions), len(glyph.LayoutGlyphs(laid.layouts)))
-	assert.Nil(t, laid.atlas)
-	assert.NotEmpty(t, laid.layouts)
+	assert.Less(t, len(atlas.Positions), len(glyph.LayoutGlyphs(layouts)))
+	assert.Nil(t, laid)
 }
 
-func TestSameKeys(t *testing.T) {
+func TestSameGlyphs(t *testing.T) {
 	a, b := glyph.Key{FontStack: "Test", ID: 'A'}, glyph.Key{FontStack: "Test", ID: 'B'}
-	glyphs := map[glyph.Key]glyph.Glyph{a: {}}
-	assert.True(t, sameKeys(glyphs, map[glyph.Key]glyph.Rect{a: {}}))
-	assert.False(t, sameKeys(glyphs, map[glyph.Key]glyph.Rect{b: {}}))
-	assert.False(t, sameKeys(glyphs, map[glyph.Key]glyph.Rect{a: {}, b: {}}))
-	assert.True(t, sameKeys(nil, nil))
+	positioned := func(keys ...glyph.Key) *glyph.PreparedLayout {
+		layout := &glyph.PreparedLayout{}
+		for _, key := range keys {
+			layout.Glyphs = append(layout.Glyphs, glyph.PositionedGlyph{Key: key, Glyph: glyph.Glyph{ID: key.ID, Bitmap: []byte{1}}})
+		}
+		// A space, which isn't drawn.
+		layout.Glyphs = append(layout.Glyphs, glyph.PositionedGlyph{Key: glyph.Key{FontStack: "Test", ID: ' '}})
+		return layout
+	}
+	taken := []takenLayout{{"Test", &glyph.PreparedLayout{Drawn: []uint32{'A'}}}}
+	atlas := func(keys ...glyph.Key) *glyph.Atlas {
+		positions := map[glyph.Key]glyph.Rect{}
+		for _, key := range keys {
+			positions[key] = glyph.Rect{}
+		}
+		return &glyph.Atlas{Positions: positions}
+	}
+	for _, test := range []struct {
+		name  string
+		taken []takenLayout
+		fresh []*glyph.PreparedLayout
+		atlas *glyph.Atlas
+		same  bool
+	}{
+		{"taken", taken, nil, atlas(a), true},
+		{"laid out", nil, []*glyph.PreparedLayout{positioned(a)}, atlas(a), true},
+		{"a glyph comes", taken, []*glyph.PreparedLayout{positioned(b)}, atlas(a), false},
+		{"a glyph goes", taken, nil, atlas(a, b), false},
+		{"nothing", nil, nil, atlas(a), false},
+	} {
+		assert.Equal(t, test.same, sameGlyphs(test.taken, test.fresh, test.atlas), test.name)
+	}
 }
 
 // Builds borrowing one fragment's text at once read it only.

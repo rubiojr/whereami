@@ -140,10 +140,7 @@ func emitLayoutQuads(layout *TextLayout, atlas *Atlas, emit func([4]geometry.Tex
 		y1 := (positioned.Y - float64(positioned.Glyph.Top) - AtlasPadding) * scale
 		x2 := x1 + float64(rectangle.Width)*scale
 		y2 := y1 + float64(rectangle.Height)*scale
-		u1 := float64(rectangle.X) / float64(atlas.Width)
-		v1 := float64(rectangle.Y) / float64(atlas.Height)
-		u2 := float64(rectangle.X+rectangle.Width) / float64(atlas.Width)
-		v2 := float64(rectangle.Y+rectangle.Height) / float64(atlas.Height)
+		u1, v1, u2, v2 := atlasUV(rectangle, atlas)
 		quad := geometry.TextQuad(x1, y1, x2, y2, u1, v1, u2, v2)
 		for _, vertex := range quad {
 			if !finite(float64(vertex.X)) || !finite(float64(vertex.Y)) || !finite(float64(vertex.U)) || !finite(float64(vertex.V)) {
@@ -155,6 +152,55 @@ func emitLayoutQuads(layout *TextLayout, atlas *Atlas, emit func([4]geometry.Tex
 		}
 	}
 	return nil
+}
+
+// RetextureLayoutMesh returns mesh for atlas: the mesh BuildLayoutMesh builds
+// for it, from a mesh built for another atlas. drawn holds the ID of each
+// quad's glyph, in fontStack, as PreparedLayout.Drawn does. Only texture
+// coordinates change: quads take their size from their glyph, not from where
+// the atlas holds it. Indices are shared. A glyph the atlas lacks, or a mesh
+// without one quad per glyph, is ErrLayoutGeometry.
+func RetextureLayoutMesh(mesh LayoutMesh, fontStack string, drawn []uint32, atlas *Atlas) (LayoutMesh, error) {
+	expanded := len(mesh.Expanded) != 0
+	if expanded && len(mesh.Expanded) != len(drawn)*24 || !expanded && len(mesh.Vertices) != len(drawn)*4 {
+		return LayoutMesh{}, ErrLayoutGeometry
+	}
+	if len(drawn) == 0 {
+		return mesh, nil
+	}
+	if atlas == nil || atlas.Width <= 0 || atlas.Height <= 0 || atlas.Width > MaxAtlasSize || atlas.Height > MaxAtlasSize {
+		return LayoutMesh{}, ErrLayoutGeometry
+	}
+	out := mesh // with the capacity BuildLayoutMesh reserves
+	if expanded {
+		out.Expanded = append(make([]float32, 0, cap(mesh.Expanded)), mesh.Expanded...)
+	} else {
+		out.Vertices = append(make([]geometry.TextVertex, 0, cap(mesh.Vertices)), mesh.Vertices...)
+	}
+	for i, id := range drawn {
+		rectangle, exists := atlas.Positions[Key{FontStack: fontStack, ID: id}]
+		if !exists || !validAtlasRect(rectangle, atlas.Width, atlas.Height) {
+			return LayoutMesh{}, ErrLayoutGeometry
+		}
+		u1, v1, u2, v2 := atlasUV(rectangle, atlas)
+		corners := [4][2]float32{{float32(u1), float32(v1)}, {float32(u2), float32(v1)}, {float32(u2), float32(v2)}, {float32(u1), float32(v2)}}
+		if expanded {
+			for vertex, corner := range [...]int{0, 1, 2, 0, 2, 3} {
+				out.Expanded[i*24+vertex*4+2], out.Expanded[i*24+vertex*4+3] = corners[corner][0], corners[corner][1]
+			}
+			continue
+		}
+		for corner := range corners {
+			out.Vertices[i*4+corner].U, out.Vertices[i*4+corner].V = corners[corner][0], corners[corner][1]
+		}
+	}
+	return out, nil
+}
+
+// atlasUV returns the texture coordinates of an atlas rectangle.
+func atlasUV(rect Rect, atlas *Atlas) (u1, v1, u2, v2 float64) {
+	return float64(rect.X) / float64(atlas.Width), float64(rect.Y) / float64(atlas.Height),
+		float64(rect.X+rect.Width) / float64(atlas.Width), float64(rect.Y+rect.Height) / float64(atlas.Height)
 }
 
 func validAtlasRect(rect Rect, width, height int) bool {
