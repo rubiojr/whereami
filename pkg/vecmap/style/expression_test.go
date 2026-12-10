@@ -90,6 +90,36 @@ func TestDepthAndBorrowedValues(t *testing.T) {
 	assert.Same(t, &fonts[0], &result.([]any)[0])
 }
 
+func TestReads(t *testing.T) {
+	deep := any([]any{"get", "class"})
+	for range MaxExpressionDepth - 1 {
+		deep = []any{"!", deep}
+	}
+	tooDeep := []any{"!", deep}
+	for _, tt := range []struct {
+		name          string
+		expression    any
+		zoom, feature bool
+	}{
+		{"nothing", nil, false, false},
+		{"a literal", "#fff", false, false},
+		{"a literal array", []any{"Noto Sans Regular"}, false, false},
+		{"zoom", []any{"interpolate", []any{"linear"}, []any{"zoom"}, 5, 1, 10, 4}, true, false},
+		{"a property", []any{"==", []any{"get", "class"}, "motorway"}, false, true},
+		{"a property's presence", []any{"!", []any{"has", "name"}}, false, true},
+		{"the geometry", []any{"==", []any{"geometry-type"}, "Polygon"}, false, true},
+		{"both", []any{"step", []any{"zoom"}, []any{"get", "rank"}, 12, 2}, true, true},
+		{"deep", deep, false, true},
+		{"too deep to evaluate", tooDeep, false, false},
+	} {
+		zoom, feature := Reads(tt.expression)
+		assert.Equal(t, tt.zoom, zoom, tt.name)
+		assert.Equal(t, tt.feature, feature, tt.name)
+	}
+	_, ok := Evaluate(tooDeep, Context{Properties: MapProperties{"class": "x"}})
+	assert.False(t, ok, "an expression Reads finds too deep doesn't evaluate")
+}
+
 func TestInterpolationAndStepBoundaries(t *testing.T) {
 	for _, tt := range []struct {
 		input float64

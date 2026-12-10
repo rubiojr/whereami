@@ -1,9 +1,11 @@
 package compiler
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"hash/maphash"
+	"slices"
 	"unsafe"
 
 	"github.com/rubiojr/whereami/pkg/vecmap/scene"
@@ -24,6 +26,16 @@ type StablePlan struct {
 	runs []stableRun
 	// draws are the ranges of drawn runs, in run order; see stableRun.
 	draws []stableDraw
+	// passed are the features that the filters of uniform line layers pass,
+	// by layer order; see uniformLines.
+	passed []passedFeatures
+}
+
+// passedFeatures are the features a layer's filter passes: how many, their
+// featureHash, and how many features the layer read.
+type passedFeatures struct {
+	order, count, read int
+	features           uint64
 }
 
 // stableDraw is one draw's range of StableMesh.
@@ -46,17 +58,22 @@ func (p *StablePlan) RetainedBytes() uint64 {
 	if p == nil {
 		return 0
 	}
-	return uint64(unsafe.Sizeof(*p)) + uint64(cap(p.runs))*uint64(unsafe.Sizeof(stableRun{})) + uint64(cap(p.draws))*uint64(unsafe.Sizeof(stableDraw{}))
+	return uint64(unsafe.Sizeof(*p)) + uint64(cap(p.runs))*uint64(unsafe.Sizeof(stableRun{})) + uint64(cap(p.draws))*uint64(unsafe.Sizeof(stableDraw{})) +
+		uint64(cap(p.passed))*uint64(unsafe.Sizeof(passedFeatures{}))
 }
 
 // StablePlanner follows the stable batches of one CompileTilePlanned call. With
 // a reference plan it borrows: stable batches are evaluated but not
 // tessellated, and emit placeholder primitives that a FragmentBuilder draws
 // from the reference's mesh. The first batch that differs aborts compilation
-// with ErrStableMismatch. Without one it records a new plan.
+// with ErrStableMismatch. Without one it records a new plan. Borrow a plan
+// compiled from the same features and layers at another zoom: line layers
+// whose filters ignore the zoom and whose paint ignores features take the
+// features their filters passed from the plan, without evaluating them.
 type StablePlanner struct {
 	reference *StablePlan
 	runs      []stableRun
+	passed    []passedFeatures
 	next      int // reference runs matched so far
 	current   int // 1 + the run being emitted, 0 between runs
 }
@@ -70,10 +87,33 @@ func (p *StablePlanner) Plan() *StablePlan {
 	if p.reference != nil {
 		return p.reference
 	}
-	return &StablePlan{runs: p.runs}
+	return &StablePlan{runs: p.runs, passed: p.passed}
 }
 
 func (p *StablePlanner) borrowing() bool { return p != nil && p.reference != nil }
+
+// pass records the features a layer's filter passes, of the features it
+// read, while recording a plan.
+func (p *StablePlanner) pass(order int, features *featureHash, count, read int) {
+	if p != nil && p.reference == nil {
+		sum, _ := features.value()
+		p.passed = append(p.passed, passedFeatures{order: order, count: count, read: read, features: sum})
+	}
+}
+
+// passedBy returns the features that the filter of the layer of this order
+// passed when the reference was recorded, if the layer read as many then.
+func (p *StablePlanner) passedBy(order, read int) (passedFeatures, bool) {
+	if !p.borrowing() {
+		return passedFeatures{}, false
+	}
+	passed := p.reference.passed
+	i, found := slices.BinarySearchFunc(passed, order, func(f passedFeatures, order int) int { return cmp.Compare(f.order, order) })
+	if !found || passed[i].read != read {
+		return passedFeatures{}, false
+	}
+	return passed[i], true
+}
 
 // begin starts emitting a stable batch.
 func (p *StablePlanner) begin(hash uint64) error {
@@ -148,6 +188,25 @@ var planSeed = maphash.MakeSeed()
 type featureHash struct {
 	hash    maphash.Hash
 	started bool
+	// sum, when known, is the hash of the features an earlier compilation
+	// added; see knownFeatures.
+	known bool
+	sum   uint64
+}
+
+// knownFeatures is the featureHash of a nonempty batch an earlier
+// compilation summed. Don't add features to it.
+func knownFeatures(sum uint64) featureHash { return featureHash{known: true, sum: sum} }
+
+// value is the hash of the features, and whether there are any.
+func (h *featureHash) value() (uint64, bool) {
+	if h.known {
+		return h.sum, true
+	}
+	if !h.started {
+		return 0, false
+	}
+	return h.hash.Sum64(), true
 }
 
 func (h *featureHash) add(feature int) {
@@ -173,9 +232,11 @@ func runHash(kind stableKind, order int, lineCap, lineJoin string, features *fea
 	h.WriteByte(0)
 	h.WriteString(lineJoin)
 	h.WriteByte(0)
-	if features != nil && features.started {
-		binary.LittleEndian.PutUint64(buffer[:], features.hash.Sum64())
-		h.Write(buffer[:])
+	if features != nil {
+		if sum, ok := features.value(); ok {
+			binary.LittleEndian.PutUint64(buffer[:], sum)
+			h.Write(buffer[:])
+		}
 	}
 	return h.Sum64()
 }

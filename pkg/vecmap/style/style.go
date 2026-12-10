@@ -36,6 +36,32 @@ func Evaluate(expression any, context Context) (any, bool) {
 	})
 }
 
+// Reads reports what evaluating expression can read besides its own values:
+// the zoom, and the feature through its properties or geometry type. It
+// looks at every array in expression, so it may report an input that no
+// evaluation reaches, but never misses one.
+func Reads(expression any) (zoom, feature bool) {
+	return reads(expression, 0)
+}
+
+func reads(expression any, depth int) (zoom, feature bool) {
+	items, ok := expression.([]any)
+	if !ok || len(items) == 0 || depth >= MaxExpressionDepth {
+		return false, false // evaluation fails that deep, reading nothing
+	}
+	switch items[0] {
+	case "zoom":
+		zoom = true
+	case "get", "has", "geometry-type":
+		feature = true
+	}
+	for _, item := range items[1:] {
+		z, f := reads(item, depth+1)
+		zoom, feature = zoom || z, feature || f
+	}
+	return zoom, feature
+}
+
 func Number(value any) (float64, bool)   { return libertyNumber(value) }
 func String(value any) string            { return libertyString(value) }
 func Truthy(value any) bool              { return libertyTruthy(value) }

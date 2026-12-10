@@ -396,6 +396,15 @@ mesh and is `ErrStableMismatch` at `Finish`. Element, vertex and draw limits cou
 the borrowed mesh, and validation skips only its contents, which passed when it
 was built.
 
+Borrow a plan compiled from the same features and layers. A line layer whose
+filter doesn't read the zoom and whose paint doesn't read features (`style.Reads`)
+gives every feature its filter passes the same paint at any zoom. A recording
+planner keeps how many features each such filter passed, of how many, and their
+hash. A borrowing planner then paints the layer from one evaluation without
+reading its features, unless the layer reads another number of features or a
+paint bakes its lines. In Liberty every line layer qualifies, so a style-zoom
+step no longer evaluates line filters once per feature.
+
 Checkpoint **re90** keeps compiler coverage at **100%**, including provenance,
 pass order, boundary-preserving coalescing, precise periods, empty output, draw and
 element limits, failure atomicity and sealed publication.

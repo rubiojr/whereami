@@ -68,6 +68,11 @@ The existing subset supports `get`, `has`, `zoom`, `geometry-type`, `!`, `all`,
 numeric mixing, rounded RGBA mixing and the original fallback selection.
 Geometry codes match MVT: 1=Point, 2=LineString, 3=Polygon.
 
+`Reads` reports, without evaluating, whether an expression can read the zoom and
+whether it can read the feature (`get`, `has`, `geometry-type`). It may report an
+input no evaluation reaches, but never misses one, so a compiler can tell paint
+that every feature shares from paint that varies by feature.
+
 This is the current Liberty subset, not a complete MapLibre style implementation.
 Compatibility details matter:
 

@@ -233,3 +233,49 @@ func TestBorrowedBuildMismatchesAndRejections(t *testing.T) {
 	assert.Positive(t, withDots.plan.RetainedBytes())
 	assert.Zero(t, (*StablePlan)(nil).RetainedBytes())
 }
+
+// countedFeatures counts the features a compilation reads.
+type countedFeatures struct {
+	mvt.FeatureSlice
+	reads *int
+}
+
+func (c countedFeatures) At(i int, dst *mvt.Feature) {
+	*c.reads++
+	c.FeatureSlice.At(i, dst)
+}
+
+func TestBorrowingSkipsTheFeaturesOfUniformLines(t *testing.T) {
+	layers := tileLayers("line", "line", "line", "line", "line", "line")
+	width := []any{"interpolate", []any{"linear"}, []any{"zoom"}, 8.0, 1.0, 12.0, 9.0}
+	rail := []any{"==", []any{"get", "class"}, "rail"}
+	road := []any{"==", []any{"get", "class"}, "road"}
+	layers[0].Filter, layers[0].Paint = rail, map[string]any{"line-color": "#ff0000", "line-width": width}
+	layers[1].Filter, layers[1].Paint = road, map[string]any{"line-width": width, "line-dasharray": []any{2.0, 1.0}}
+	layers[5].Filter, layers[5].Paint = []any{"==", []any{"get", "class"}, "path"}, map[string]any{"line-width": width}
+	// These read their features again: a gap bakes the lines, paint reads
+	// the class, and a filter reads the zoom.
+	layers[2].Filter, layers[2].Paint = rail, map[string]any{"line-width": width, "line-gap-width": 2.0}
+	layers[3].Paint = map[string]any{"line-width": width, "line-color": []any{"match", []any{"get", "class"}, "rail", "#000000", "#ffffff"}}
+	layers[4].Filter, layers[4].Paint = []any{"all", rail, []any{">=", []any{"zoom"}, 9.0}}, map[string]any{"line-width": width}
+	features := mvt.FeatureSlice{lineFeature(mvt.Properties{"class": "rail"}), lineFeature(mvt.Properties{"class": "road"}), lineFeature(mvt.Properties{"class": "rail"})}
+	compile := func(zoom float64, planner *StablePlanner) ([]Primitive, int) {
+		t.Helper()
+		reads := 0
+		var primitives []Primitive
+		sources := map[string]countedFeatures{"source": {FeatureSlice: features, reads: &reads}}
+		require.NoError(t, CompileTilePlanned(layers, sources, LayerOptions{SourceZoom: 9, Zoom: zoom, Indexed: true, ExtrudeLines: true, ShaderDashes: true},
+			planner, func(p Primitive) error { primitives = append(primitives, p); return nil }, nil))
+		return primitives, reads
+	}
+	recording := NewStablePlanner(nil)
+	_, reads := compile(9, recording)
+	assert.Equal(t, 6*len(features), reads, "recording reads every layer's features")
+	plan := recording.Plan()
+	got, reads := compile(9.5, NewStablePlanner(plan))
+	assert.Equal(t, 3*len(features), reads, "borrowing skips the uniform lines: plain, dashed, and with no features")
+	want, reads := compile(9.5, NewStablePlanner(&StablePlan{runs: plan.runs}))
+	assert.Equal(t, 6*len(features), reads, "a plan without records reads every layer's features")
+	assert.Equal(t, want, got)
+	require.NotEmpty(t, got)
+}

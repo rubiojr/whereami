@@ -160,7 +160,7 @@ func (b *FragmentBuilder) StablePlan(compiled *StablePlan) *StablePlan {
 	if compiled == nil || !b.packing.closed || b.packing.err != nil || !b.packing.split {
 		return nil
 	}
-	plan := &StablePlan{runs: slices.Clone(compiled.runs)}
+	plan := &StablePlan{runs: slices.Clone(compiled.runs), passed: compiled.passed}
 	for i, draws := range b.runDraws {
 		if draws[1] > draws[0] && i < len(plan.runs) {
 			run := &plan.runs[i]

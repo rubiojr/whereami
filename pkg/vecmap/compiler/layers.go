@@ -307,6 +307,15 @@ func compileLine(features mvt.Features, layer style.CompiledLayer, options Layer
 	if err != nil || sinks.baked == nil {
 		return ErrOptions
 	}
+	uniform := sinks.plan != nil && uniformLines(layer)
+	if uniform {
+		if batches, ok := sinks.uniformBatches(layer, featureCount(features), options.Zoom, geometryScale); ok {
+			return emitLines(batches, layer.Order, options.Indexed, limit, sinks)
+		}
+	}
+	recording := uniform && !sinks.plan.borrowing()
+	var passed featureHash
+	count := 0
 	batches := make([]lineBatch, 0, 4)
 	indexes := make(map[string]int)
 	feature := sinks.feature()
@@ -316,35 +325,12 @@ func compileLine(features mvt.Features, layer style.CompiledLayer, options Layer
 		if !layer.Matches(evaluation) {
 			continue
 		}
-		color, ok := layer.ColorValue("line-color", evaluation, style.Color{Alpha: 255})
-		if !ok {
-			continue
+		if recording {
+			passed.add(i)
+			count++
 		}
-		color = style.ColorWithOpacity(color, layer.NumberValue("line-opacity", evaluation, 1))
-		pixels := layer.NumberValue("line-width", evaluation, 1)
-		width := pixels / geometryScale
-		gap := layer.NumberValue("line-gap-width", evaluation, 0) / geometryScale
-		if width <= 0 || color.Alpha == 0 {
-			continue
-		}
-		dashes := evaluatedNumbers(layer, "line-dasharray", evaluation)
-		basePaint := linePaint{
-			color: color, width: width, pixels: pixels,
-			offset:  layer.NumberValue("line-offset", evaluation, 0) / geometryScale,
-			dashKey: numberListKey(dashes), dashes: dashes,
-			lineCap:  layer.StringValue("line-cap", evaluation, "butt"),
-			lineJoin: layer.StringValue("line-join", evaluation, "miter"),
-		}
-		paints := []linePaint{basePaint}
-		if gap > 0 {
-			distance := (gap + width) / 2
-			first := basePaint
-			first.offset -= distance
-			second := basePaint
-			second.offset += distance
-			paints = []linePaint{first, second}
-		}
-		for _, paint := range paints {
+		paints, n := linePaints(layer, evaluation, geometryScale)
+		for _, paint := range paints[:n] {
 			paintKey := linePaintKey(paint)
 			batchIndex, exists := indexes[paintKey]
 			if !exists {
@@ -365,7 +351,91 @@ func compileLine(features mvt.Features, layer style.CompiledLayer, options Layer
 			}
 		}
 	}
+	if recording {
+		sinks.plan.pass(layer.Order, &passed, count, featureCount(features))
+	}
 	return emitLines(batches, layer.Order, options.Indexed, limit, sinks)
+}
+
+// lineProperties are the paint and layout properties linePaints evaluates.
+var lineProperties = [...]string{"line-color", "line-opacity", "line-width", "line-gap-width", "line-dasharray", "line-offset", "line-cap", "line-join"}
+
+// linePaints evaluates the paint of a feature: none when it draws nothing,
+// and one for each side of a line with a gap.
+func linePaints(layer style.CompiledLayer, evaluation style.Context, geometryScale float64) (paints [2]linePaint, n int) {
+	color, ok := layer.ColorValue("line-color", evaluation, style.Color{Alpha: 255})
+	if !ok {
+		return paints, 0
+	}
+	color = style.ColorWithOpacity(color, layer.NumberValue("line-opacity", evaluation, 1))
+	pixels := layer.NumberValue("line-width", evaluation, 1)
+	width := pixels / geometryScale
+	gap := layer.NumberValue("line-gap-width", evaluation, 0) / geometryScale
+	if width <= 0 || color.Alpha == 0 {
+		return paints, 0
+	}
+	dashes := evaluatedNumbers(layer, "line-dasharray", evaluation)
+	paint := linePaint{
+		color: color, width: width, pixels: pixels,
+		offset:  layer.NumberValue("line-offset", evaluation, 0) / geometryScale,
+		dashKey: numberListKey(dashes), dashes: dashes,
+		lineCap:  layer.StringValue("line-cap", evaluation, "butt"),
+		lineJoin: layer.StringValue("line-join", evaluation, "miter"),
+	}
+	if gap > 0 {
+		distance := (gap + width) / 2
+		paints[0], paints[1] = paint, paint
+		paints[0].offset -= distance
+		paints[1].offset += distance
+		return paints, 2
+	}
+	paints[0] = paint
+	return paints, 1
+}
+
+// uniformLines reports whether a line layer's filter passes the same
+// features at every zoom, because it doesn't read the zoom, and gives them
+// all the same paint, because the paint doesn't read features. Its batches
+// then hold every feature the filter passes, one for each paint.
+func uniformLines(layer style.CompiledLayer) bool {
+	if zoom, _ := style.Reads(layer.Filter); zoom {
+		return false
+	}
+	for _, name := range lineProperties {
+		value, exists := layer.Paint[name]
+		if !exists {
+			value = layer.Layout[name]
+		}
+		if _, feature := style.Reads(value); feature {
+			return false
+		}
+	}
+	return true
+}
+
+// uniformBatches are the batches of a uniform line layer for a borrowing
+// compilation, without evaluating its features: one evaluation paints them,
+// and they hold the features the reference's filter passed. It fails when the
+// reference has no record of the layer reading as many features, or a batch
+// needs paths.
+func (s lineSinks) uniformBatches(layer style.CompiledLayer, read int, zoom, geometryScale float64) ([]lineBatch, bool) {
+	passed, ok := s.plan.passedBy(layer.Order, read)
+	if !ok {
+		return nil, false
+	}
+	if passed.count == 0 {
+		return nil, true
+	}
+	paints, n := linePaints(layer, style.Context{Zoom: zoom}, geometryScale)
+	batches := make([]lineBatch, n)
+	for i, paint := range paints[:n] {
+		if route, _ := s.route(paint); route == bakedRoute {
+			return nil, false // baked lines need the features' paths
+		}
+		batches[i] = s.newLineBatch(paint)
+		batches[i].features = knownFeatures(passed.features)
+	}
+	return batches, true
 }
 
 func emitLines(batches []lineBatch, order int, indexed bool, limit int, sinks lineSinks) error {
