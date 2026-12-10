@@ -200,6 +200,12 @@ default is off.
 - Tile source zoom is 0–14 and evaluated zoom is finite in 0–20.
 - `TriangleLimit` lowers the existing 2,000,000 aggregate base-triangle ceiling.
   `CandidateLimit` lowers the 10,000-candidate ceiling shared across symbol layers.
+  Past it, the largest layers lose candidates: each layer keeps its own up to a
+  common cap, so a few labels of one layer keep their place against thousands of
+  another's, which mostly collide anyway. A layer keeps the candidates placement
+  accepts first: lowest sort keys, then input order. Layers are evaluated from the
+  last, which placement accepts first, up to twice the limit. `Limits` names each
+  layer that lost candidates.
 - `ElementLimit` lowers the existing 36,780,000 packed-element ceiling;
   `DrawLimit` lowers the 65,536 provenance-record ceiling. Zero selects defaults.
   A finite style value that overflows float32 packed geometry fails atomically.

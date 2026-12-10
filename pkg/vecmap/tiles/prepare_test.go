@@ -212,11 +212,9 @@ func TestPrepareFailureAndLimits(t *testing.T) {
 	p, err = Prepare(make([]byte, mvt.MaxTileBytes+1), nil, base)
 	assert.ErrorIs(t, err, mvt.ErrTileResourceLimit)
 	assert.Nil(t, p)
-	for _, o := range []PrepareOptions{{Tile: testTile, Zoom: 3, TriangleLimit: 1}, {Tile: testTile, Zoom: 3, CandidateLimit: 1}} {
-		p, err := Prepare(preparePBF(), prepareStyle(t), o)
-		assert.ErrorIs(t, err, mvt.ErrFeatureResourceLimit)
-		assert.Nil(t, p)
-	}
+	p, err = Prepare(preparePBF(), prepareStyle(t), PrepareOptions{Tile: testTile, Zoom: 3, TriangleLimit: 1})
+	assert.ErrorIs(t, err, mvt.ErrFeatureResourceLimit)
+	assert.Nil(t, p)
 	for _, o := range []PrepareOptions{{Tile: testTile, Zoom: 3, ElementLimit: 1}, {Tile: testTile, Zoom: 3, DrawLimit: 1}} {
 		p, err := Prepare(preparePBF(), prepareStyle(t), o)
 		require.NoError(t, err)
@@ -376,5 +374,120 @@ func TestBuiltFragmentsHoldNoUnusedCapacity(t *testing.T) {
 			assert.GreaterOrEqual(t, built.Fragment.RetainedBytes(), exact)
 			require.NoError(t, built.Fragment.Scene.Validate())
 		}
+	}
+}
+
+// Past the candidate limit, the largest layers lose candidates, down to a
+// common cap, and keep those placement accepts first.
+func TestCandidatesPastTheLimitTrimTheLargestLayers(t *testing.T) {
+	// n points along a row, with rank 0, 1, 2, 3, 0, ...
+	points := func(n int) []byte {
+		data := pbfBytes(1, []byte("labels"))
+		for i := range n {
+			tags := binary.AppendUvarint(binary.AppendUvarint(nil, 0), uint64(i%4))
+			data = append(data, pbfBytes(2, append(pbfBytes(2, tags), featurePBF(1, []uint32{9, uint32(20 + 16*i), 256})...))...)
+		}
+		data = append(data, pbfBytes(3, []byte("rank"))...)
+		for rank := range uint64(4) {
+			data = append(data, pbfBytes(4, pbfInt(5, rank))...)
+		}
+		data = append(data, pbfInt(5, 256)...)
+		data = append(data, pbfInt(15, 2)...)
+		return pbfBytes(3, data)
+	}
+	layers, err := style.Parse([]byte(`{"version":8,"layers":[
+		{"id":"small","type":"symbol","source-layer":"labels","filter":["==",["get","rank"],3],"layout":{"text-field":"A","text-font":["Test"]}},
+		{"id":"middle","type":"symbol","source-layer":"labels","layout":{"text-field":"A","text-font":["Test"],"symbol-sort-key":["get","rank"]}},
+		{"id":"last","type":"symbol","source-layer":"labels","layout":{"text-field":"A","text-font":["Test"]}}
+	]}`))
+	require.NoError(t, err)
+	byLayer := func(p *Prepared) map[string]int {
+		counts := map[string]int{}
+		for _, s := range p.symbols {
+			counts[s.LayerID]++
+		}
+		return counts
+	}
+	p, err := Prepare(points(10), layers, PrepareOptions{Tile: testTile, Zoom: 3})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"small": 2, "middle": 10, "last": 10}, byLayer(p))
+	assert.Empty(t, p.Limits())
+	all := p.symbols
+
+	p, err = Prepare(points(10), layers, PrepareOptions{Tile: testTile, Zoom: 3, CandidateLimit: 14})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"small": 2, "middle": 6, "last": 6}, byLayer(p), "the small layer whole, the others cut to 6")
+	assert.Equal(t, all[:2], p.symbols[:2])
+	// Ranks 0 and 1 of the middle layer: features 0, 1, 4, 5, 8 and 9.
+	assert.Equal(t, []placement.Symbol{all[2], all[3], all[6], all[7], all[10], all[11]}, p.symbols[2:8], "the middle layer's lowest sort keys, in input order")
+	assert.Equal(t, all[12:18], p.symbols[8:], "the last layer's first")
+	limits := p.Limits()
+	require.Len(t, limits, 2)
+	for i, name := range []string{"middle", "last"} {
+		assert.Equal(t, mvt.LayerLimits{Name: name, LimitSummary: mvt.LimitSummary{Skipped: 4, LastFeatureIndex: -1, Last: placement.ErrSymbolLimit}}, limits[i])
+	}
+	// The cap leaves 15 - 2 = 13 for two layers: the last one takes the 7th.
+	p, err = Prepare(points(10), layers, PrepareOptions{Tile: testTile, Zoom: 3, CandidateLimit: 15})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]int{"small": 2, "middle": 6, "last": 7}, byLayer(p))
+
+	// Evaluation stops at twice the limit, from the last layer back.
+	source, err := Decode(points(10), false)
+	require.NoError(t, err)
+	for range 2 {
+		p, err = PrepareSource(source, layers, PrepareOptions{Tile: testTile, Zoom: 3, CandidateLimit: 5})
+		require.NoError(t, err)
+		assert.Equal(t, map[string]int{"last": 5}, byLayer(p))
+		limits := p.Limits()
+		require.Len(t, limits, 3)
+		assert.Equal(t, []string{"small", "middle", "last"}, []string{limits[0].Name, limits[1].Name, limits[2].Name})
+		assert.Equal(t, []int{0, 0, 5}, []int{limits[0].Skipped, limits[1].Skipped, limits[2].Skipped}, "left out, left out, cut")
+	}
+	assert.Empty(t, source.tile.Limits, "a source's limits are shared by its preparations and stay as they are")
+}
+
+// A layer alone past placement.MaxSymbols keeps its first candidates, and
+// leaves room for a small layer.
+func TestOneLayerPastTheLimit(t *testing.T) {
+	features := make([][]byte, placement.MaxSymbols+1)
+	for i := range features {
+		features[i] = featurePBF(1, []uint32{9, uint32(i%250 + 3), uint32(i/250 + 3)})
+	}
+	few := layerPBF("few", featurePBF(1, []uint32{9, 10, 10}), featurePBF(1, []uint32{9, 20, 10}), featurePBF(1, []uint32{9, 30, 10}))
+	layers, err := style.Parse([]byte(`{"version":8,"layers":[
+		{"id":"other","type":"symbol","source-layer":"few","layout":{"text-field":"B","text-font":["Test"]}},
+		{"id":"many","type":"symbol","source-layer":"labels","layout":{"text-field":"A","text-font":["Test"]}}
+	]}`))
+	require.NoError(t, err)
+	p, err := Prepare(append(few, layerPBF("labels", features...)...), layers, PrepareOptions{Tile: testTile, Zoom: 3})
+	require.NoError(t, err)
+	require.Len(t, p.symbols, placement.MaxSymbols)
+	assert.Equal(t, "other", p.symbols[2].LayerID)
+	assert.Equal(t, "many", p.symbols[3].LayerID)
+	// Feature i is at zigzag-encoded (i%250+3, i/250+3); many keeps 0 to 9,996.
+	at := func(i int) geometry.Point {
+		zig := func(n int) float64 { return float64(n>>1 ^ -(n & 1)) }
+		return geometry.Point{X: zig(i%250 + 3), Y: zig(i/250 + 3)}
+	}
+	assert.Equal(t, at(0), p.symbols[3].Anchor)
+	assert.Equal(t, at(placement.MaxSymbols-4), p.symbols[len(p.symbols)-1].Anchor)
+	assert.Equal(t, []mvt.LayerLimits{{Name: "many", LimitSummary: mvt.LimitSummary{Skipped: 3, LastFeatureIndex: -1, Last: placement.ErrSymbolLimit}}}, p.Limits(),
+		"3 of those evaluated; more weren't")
+}
+
+func TestFairShares(t *testing.T) {
+	for _, test := range []struct {
+		counts []int
+		limit  int
+		want   []int
+	}{
+		{[]int{3, 4}, 10, []int{3, 4}},
+		{[]int{3, 4}, 7, []int{3, 4}},
+		{[]int{10, 10, 10}, 14, []int{4, 5, 5}},
+		{[]int{1, 100, 2, 50}, 40, []int{1, 18, 2, 19}},
+		{[]int{0, 10}, 5, []int{0, 5}},
+		{nil, 5, nil},
+	} {
+		assert.Equal(t, test.want, fairShares(test.counts, test.limit), "%v in %d", test.counts, test.limit)
 	}
 }

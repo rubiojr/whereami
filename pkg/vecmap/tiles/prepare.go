@@ -1,6 +1,7 @@
 package tiles
 
 import (
+	"cmp"
 	"errors"
 	"iter"
 	"math"
@@ -269,6 +270,7 @@ func prepareSource(source *Source, layers []style.CompiledLayer, options Prepare
 	}
 	tile := source.tile
 	p := &Prepared{options: options, limits: tile.Limits, orders: make([]int, len(layers))}
+	var symbolLayers []style.CompiledLayer
 	for i, layer := range layers {
 		p.orders[i] = layer.Order
 	}
@@ -279,12 +281,11 @@ func prepareSource(source *Source, layers []style.CompiledLayer, options Prepare
 		p.primitives = append(p.primitives, primitive)
 		return nil
 	}, func(layer style.CompiledLayer) error {
-		return placement.PrepareSymbols(tile.Layers[layer.SourceLayer], layer,
-			placement.SymbolOptions{SourceZoom: options.Tile.Z, Zoom: options.Zoom, Coarser: options.Coarser, Limit: options.CandidateLimit - len(p.symbols)},
-			func(symbol placement.Symbol) error { p.symbols = append(p.symbols, symbol); return nil })
+		symbolLayers = append(symbolLayers, layer)
+		return nil
 	})
-	if errors.Is(err, placement.ErrSymbolLimit) {
-		err = mvt.ErrFeatureResourceLimit
+	if err == nil {
+		err = p.prepareSymbols(tile, symbolLayers)
 	}
 	if err != nil {
 		return nil, err
@@ -316,6 +317,108 @@ func (o PrepareOptions) validate(layers []style.CompiledLayer) error {
 		}
 	}
 	return nil
+}
+
+// prepareSymbols evaluates the label candidates of symbol layers. Past
+// CandidateLimit, the largest layers lose candidates: every layer keeps its
+// own up to a common cap, which the limit sets. A layer that holds thousands
+// mostly loses them to collisions anyway, and a few labels of another layer
+// keep their place. Within a layer, it keeps those placement accepts first.
+// Layers are evaluated from the last, which placement accepts first, up to
+// twice the limit; earlier ones are left out. A layer that loses candidates
+// is recorded in Limits under its ID, with how many of those evaluated it
+// lost: one layer's evaluation also stops at placement.MaxSymbols.
+func (p *Prepared) prepareSymbols(tile *mvt.Tile, layers []style.CompiledLayer) error {
+	limit := p.options.CandidateLimit
+	byLayer := make([][]placement.Symbol, len(layers))
+	stopped := make([]bool, len(layers)) // evaluation stopped at MaxSymbols
+	counts := make([]int, len(layers))
+	first, evaluated := 0, 0
+	for i := len(layers) - 1; i >= 0; i-- {
+		if evaluated >= 2*limit {
+			first = i + 1
+			break
+		}
+		layer := layers[i]
+		err := placement.PrepareSymbols(tile.Layers[layer.SourceLayer], layer,
+			placement.SymbolOptions{SourceZoom: p.options.Tile.Z, Zoom: p.options.Zoom, Coarser: p.options.Coarser, Limit: placement.MaxSymbols},
+			func(symbol placement.Symbol) error { byLayer[i] = append(byLayer[i], symbol); return nil })
+		stopped[i] = errors.Is(err, placement.ErrSymbolLimit)
+		if err != nil && !stopped[i] {
+			return err
+		}
+		counts[i] = len(byLayer[i])
+		evaluated += counts[i]
+	}
+	shares := fairShares(counts[first:], limit)
+	total := 0
+	for i, layer := range layers {
+		if i < first {
+			p.limits = append(slices.Clip(p.limits), mvt.LayerLimits{Name: layer.ID, LimitSummary: mvt.LimitSummary{LastFeatureIndex: -1, Last: placement.ErrSymbolLimit}})
+			continue
+		}
+		if share := shares[i-first]; share < counts[i] || stopped[i] {
+			if share < counts[i] {
+				byLayer[i] = firstAccepted(byLayer[i], share)
+			}
+			p.limits = append(slices.Clip(p.limits), mvt.LayerLimits{Name: layer.ID, LimitSummary: mvt.LimitSummary{
+				Skipped: counts[i] - share, LastFeatureIndex: -1, Last: placement.ErrSymbolLimit}})
+		}
+		total += len(byLayer[i])
+	}
+	p.symbols = make([]placement.Symbol, 0, total)
+	for _, candidates := range byLayer {
+		p.symbols = append(p.symbols, candidates...)
+	}
+	return nil
+}
+
+// fairShares divides limit among layers with counts candidates: each keeps
+// its own up to a common cap. The slots the cap leaves over go to the last
+// of the layers it cuts, which placement accepts first.
+func fairShares(counts []int, limit int) []int {
+	shares := slices.Clone(counts)
+	sorted := slices.Clone(counts)
+	slices.Sort(sorted)
+	remaining, left := limit, len(sorted)
+	for _, n := range sorted {
+		if n*left > remaining {
+			break
+		}
+		remaining -= n
+		left--
+	}
+	if left == 0 {
+		return shares // everything fits
+	}
+	capped, extra := remaining/left, remaining%left
+	for i := len(shares) - 1; i >= 0; i-- {
+		if shares[i] > capped {
+			shares[i] = capped
+			if extra > 0 {
+				shares[i]++
+				extra--
+			}
+		}
+	}
+	return shares
+}
+
+// firstAccepted returns the n of a layer's candidates that placement would
+// accept first, by ascending sort key then input order, in input order.
+func firstAccepted(candidates []placement.Symbol, n int) []placement.Symbol {
+	order := make([]int, len(candidates))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(candidates[a].SortKey, candidates[b].SortKey) })
+	order = order[:n]
+	slices.Sort(order)
+	kept := make([]placement.Symbol, n)
+	for j, i := range order {
+		kept[j] = candidates[i]
+	}
+	return kept
 }
 
 // TextRequests exposes immutable text/font/options with original candidate keys.
