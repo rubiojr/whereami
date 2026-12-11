@@ -26,13 +26,17 @@ type Symbol struct {
 	IconLineAngle       float64
 	ViewportAligned     bool
 	IconViewportAligned bool
-	SortKey             float64
-	TextAllowsOverlap   bool
-	IconAllowsOverlap   bool
-	TextOptional        bool
-	IconOptional        bool
-	TextPadding         float64
-	IconPadding         float64
+	// Spaced marks line placement: anchors repeat along lines at
+	// symbol-spacing, converted to tile units at the style zoom, so they move
+	// whenever it changes.
+	Spaced            bool
+	SortKey           float64
+	TextAllowsOverlap bool
+	IconAllowsOverlap bool
+	TextOptional      bool
+	IconOptional      bool
+	TextPadding       float64
+	IconPadding       float64
 
 	Text          string
 	FontFamily    string
@@ -215,7 +219,7 @@ func SymbolSpacing(screenPixels float64, sourceZoom uint32, drawnZoom float64) f
 func evaluateSymbol(candidate *Symbol, layer style.CompiledLayer, context style.Context, anchor Anchor, mode, text, iconName, family, stack string) {
 	*candidate = Symbol{
 		Order: layer.Order, LayerID: layer.ID, Anchor: anchor.Point,
-		LineAngle: anchor.Angle, IconLineAngle: anchor.RawAngle,
+		LineAngle: anchor.Angle, IconLineAngle: anchor.RawAngle, Spaced: mode == "line",
 		Text: text, FontFamily: family, FontStack: stack, IconName: iconName,
 	}
 	for _, field := range symbolFields {

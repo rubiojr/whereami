@@ -332,3 +332,139 @@ func TestCandidatesFollowFromTheLastPreparation(t *testing.T) {
 	assert.Equal(t, map[string]string{"late": "base", "labels": "base"}, reusing(trimmed, 4, 2))
 	assert.Equal(t, map[string]string{"names": "R", "late": "L", "labels": "A"}, reusing(StableBase{}, 4, 0))
 }
+
+// firstSymbol is the address of a mesh's first symbol vertex.
+func firstSymbol(mesh *scene.Mesh) any {
+	switch {
+	case mesh == nil:
+		return nil
+	case len(mesh.PackedSymbols) > 0:
+		return &mesh.PackedSymbols[0]
+	case len(mesh.Vertices) > 0:
+		return &mesh.Vertices[0]
+	}
+	return nil
+}
+
+func TestBuildsBorrowTheLastSymbolMesh(t *testing.T) {
+	layers, err := style.Parse([]byte(`{"version":8,"layers":[
+		{"id":"land","type":"fill","source-layer":"land","paint":{"fill-color":"#203040"}},
+		{"id":"water","type":"fill","source-layer":"land","paint":{"fill-color":"#0000ff","fill-opacity":["step",["zoom"],1,3.75,0]}},
+		{"id":"names","type":"symbol","source-layer":"roads","layout":{"text-field":"A","text-font":["Test"],"symbol-placement":"line"}},
+		{"id":"late","type":"symbol","source-layer":"labels","minzoom":3.25,"layout":{"text-field":"A","text-font":["Test"]}},
+		{"id":"labels","type":"symbol","source-layer":"labels",
+		 "layout":{"text-field":"A","text-font":["Test"],"icon-image":"dot","text-size":["step",["zoom"],12,3.25,14,3.75,12],
+		           "icon-size":["step",["zoom"],1,3.75,2]}}
+	]}`))
+	require.NoError(t, err)
+	zooms := []float64{3, 3.5, 4, 3.5}
+	for _, packed := range []bool{false, true} {
+		options := residentOptions(true, true, true)
+		options.PackedSymbols, options.ShortIndices = packed, packed
+		requireReuseMatchesFull(t, residentPBF(), layers, options, zooms, constantAssets())
+
+		source, err := Decode(residentPBF(), true)
+		require.NoError(t, err)
+		assets := prepareAssets()
+		var base StableBase
+		var shared, stable []bool
+		for _, zoom := range zooms {
+			o := options
+			o.Zoom = zoom
+			p, err := PrepareSourceReusing(source, layers, o, base)
+			require.NoError(t, err)
+			built, err := p.BuildOwned(assets, 1<<30)
+			require.NoError(t, err)
+			f := built.Fragment
+			mesh := fragmentMesh(f, compiler.SymbolMesh)
+			require.NotNil(t, firstSymbol(mesh))
+			shared = append(shared, base.symbols != nil && firstSymbol(&base.symbols.mesh) == firstSymbol(mesh))
+			stable = append(stable, built.Borrowed)
+			lines := 0
+			for i, drawn := range f.Draws {
+				if drawn.Layer == layers[2].Order {
+					assert.Equal(t, uint64(compiler.DynamicMesh), f.Scene.Draws[i].Mesh, "line labels move with the zoom")
+					lines++
+				}
+			}
+			assert.Positive(t, lines)
+			require.NotNil(t, f.stable.symbolPlan)
+			without := *f
+			without.stable.symbolPlan = nil
+			assert.Equal(t, f.stable.symbolPlan.RetainedBytes(), f.RetainedBytes()-without.RetainedBytes())
+			base = f.StableBase()
+		}
+		// The late layer's labels are new at 3.5; the sizes of the others
+		// change at 4, which only their draws carry, and their mesh is
+		// borrowed though the water's isn't.
+		assert.Equal(t, []bool{false, false, true, true}, shared, "packed %t", packed)
+		assert.Equal(t, []bool{false, true, false, false}, stable)
+	}
+	// A build that finds a pattern sprite gone prepares in full, and still
+	// borrows the symbol mesh.
+	patterned, err := style.Parse([]byte(`{"version":8,"layers":[
+		{"id":"dots","type":"fill","source-layer":"land","paint":{"fill-pattern":"dots"}},
+		{"id":"labels","type":"symbol","source-layer":"labels","layout":{"text-field":"A","text-font":["Test"],"icon-image":"dot"}}]}`))
+	require.NoError(t, err)
+	source, err := Decode(residentPBF(), true)
+	require.NoError(t, err)
+	var base StableBase
+	var shared, stable []bool
+	for _, zoom := range []float64{3, 3.5, 4} {
+		assets := prepareAssets()
+		if zoom >= 4 {
+			sprites := assets.Sprite
+			assets.Sprite = func(name string, color style.Color, opacity float64) (sprite.Image, bool) {
+				if name == "dots" {
+					return sprite.Image{}, false
+				}
+				return sprites(name, color, opacity)
+			}
+		}
+		o := residentOptions(true, true, true)
+		o.Zoom = zoom
+		p, err := PrepareSourceReusing(source, patterned, o, base)
+		require.NoError(t, err)
+		built, err := p.BuildOwned(assets, 1<<30)
+		require.NoError(t, err)
+		shared = append(shared, base.symbols != nil && firstSymbol(&base.symbols.mesh) == firstSymbol(fragmentMesh(built.Fragment, compiler.SymbolMesh)))
+		stable = append(stable, built.Borrowed)
+		base = built.Fragment.StableBase()
+	}
+	assert.Equal(t, []bool{false, true, true}, shared)
+	assert.Equal(t, []bool{false, true, false}, stable)
+
+	// Icons without text keep a plan too.
+	icons, err := style.Parse([]byte(`{"version":8,"layers":[
+		{"id":"land","type":"fill","source-layer":"land","paint":{"fill-color":"#203040"}},
+		{"id":"icons","type":"symbol","source-layer":"labels","layout":{"icon-image":"dot","icon-size":["step",["zoom"],1,3.25,2]}}]}`))
+	require.NoError(t, err)
+	base = StableBase{}
+	shared = nil
+	for _, zoom := range []float64{3, 3.5} {
+		o := residentOptions(true, true, true)
+		o.Zoom = zoom
+		p, err := PrepareSourceReusing(source, icons, o, base)
+		require.NoError(t, err)
+		built, err := p.BuildOwned(prepareAssets(), 1<<30)
+		require.NoError(t, err)
+		require.Nil(t, built.Fragment.stable.text)
+		shared = append(shared, base.symbols != nil && firstSymbol(&base.symbols.mesh) == firstSymbol(fragmentMesh(built.Fragment, compiler.SymbolMesh)))
+		base = built.Fragment.StableBase()
+	}
+	assert.Equal(t, []bool{false, true}, shared)
+
+	// A symbol mesh comes with a StableMesh to borrow.
+	labels, err := style.Parse([]byte(`{"version":8,"layers":[
+		{"id":"labels","type":"symbol","source-layer":"labels","layout":{"text-field":"A","text-font":["Test"]}}]}`))
+	require.NoError(t, err)
+	options := residentOptions(true, true, true)
+	options.Zoom = 3
+	p, err := Prepare(residentPBF(), labels, options)
+	require.NoError(t, err)
+	built, err := p.BuildOwned(prepareAssets(), 1<<30)
+	require.NoError(t, err)
+	require.NotNil(t, fragmentMesh(built.Fragment, compiler.SymbolMesh))
+	require.Nil(t, fragmentMesh(built.Fragment, compiler.StableMesh))
+	assert.Equal(t, StableBase{}, built.Fragment.StableBase())
+}

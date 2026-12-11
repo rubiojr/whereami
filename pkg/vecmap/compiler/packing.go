@@ -62,6 +62,21 @@ type SceneBuilder struct {
 	packedLabel   []scene.PackedSymbolVertex
 	// halos are where symbolLayer packed each candidate's halo, by index.
 	halos []textRange
+	// key holds the texture key of the last icon; see iconKey.
+	key []byte
+	// With ResidentSymbols in a FragmentBuilder, planning records the
+	// symbols packed in SymbolMesh, in packing order, and slots where each
+	// of a layer's symbols is in it, by index; symbolFirst is where Finish
+	// placed SymbolMesh's sections in its indices. See SymbolPlan.
+	planning    []plannedSymbol
+	slots       []int32
+	symbolFirst [scene.LayoutCount]uint32
+	// borrowedSymbols is a SymbolMesh from an earlier build, published as
+	// is, symbolPlan the plan its draws come from and borrowedAt, by
+	// candidate, where each symbol is in it; see BorrowSymbols.
+	borrowedSymbols *scene.Mesh
+	symbolPlan      *SymbolPlan
+	borrowedAt      []int32
 }
 
 // NewSceneBuilder selects the output topology. Zero maximumElements selects the
@@ -343,18 +358,25 @@ func (b *SceneBuilder) elements() int {
 	return b.mesh.Count() + b.dynamic.Count() + b.symbols.Count() + elements
 }
 
-// borrowedCounts are the draw elements and vertices of a borrowed StableMesh.
+// borrowedCounts are the draw elements and vertices of a borrowed StableMesh
+// and SymbolMesh.
 func (b *SceneBuilder) borrowedCounts() (elements, vertices int) {
-	if b.borrowed == nil {
-		return 0, 0
+	for _, mesh := range [...]*scene.Mesh{b.borrowed, b.borrowedSymbols} {
+		if mesh == nil {
+			continue
+		}
+		packed := 0
+		for layout := range scene.LayoutCount {
+			packed += mesh.Len(layout)
+		}
+		vertices += packed
+		if b.indexed {
+			elements += mesh.IndexCount()
+		} else {
+			elements += packed
+		}
 	}
-	for layout := range scene.LayoutCount {
-		vertices += b.borrowed.Len(layout)
-	}
-	if b.indexed {
-		return b.borrowed.IndexCount(), vertices
-	}
-	return vertices, vertices
+	return elements, vertices
 }
 
 // target selects the mesh receiving the next geometry and its scene-local ID.
@@ -414,11 +436,13 @@ func (b *SceneBuilder) floatLayout(directions, distances bool) scene.Layout {
 // publish adds a mesh of exact buffers: growth slack would stay allocated, and
 // charged, for as long as the scene is retained. It moves the draws of an
 // indexed mesh from their section's indices to the shared index buffer.
-func (b *SceneBuilder) publish(s *sections, id uint64) {
+// publish adds a mesh to the scene and has its draws count from the start of
+// its indices. It returns where its sections start in them.
+func (b *SceneBuilder) publish(s *sections, id uint64) [scene.LayoutCount]uint32 {
 	mesh, first := s.mesh(id)
 	b.result.Meshes = append(b.result.Meshes, mesh)
 	if !b.indexed {
-		return
+		return first
 	}
 	for _, draws := range [][]scene.Draw{b.result.Draws, b.hidden} {
 		for i := range draws {
@@ -427,6 +451,7 @@ func (b *SceneBuilder) publish(s *sections, id uint64) {
 			}
 		}
 	}
+	return first
 }
 
 // offsetScale reports whether size can travel as Material.OffsetScale, where
@@ -449,6 +474,17 @@ func (b *SceneBuilder) ready() bool {
 		return false
 	}
 	return true
+}
+
+// keyedTexture is Texture with a key that is copied only for a new texture.
+func (b *SceneBuilder) keyedTexture(key []byte, width, height int, pixels []byte) uint64 {
+	if !b.ready() {
+		return 0
+	}
+	if id, exists := b.textures[string(key)]; exists {
+		return id
+	}
+	return b.Texture(string(key), width, height, pixels)
 }
 
 // Texture assigns IDs from one in first-use order. Repeated keys reuse the first
@@ -766,6 +802,10 @@ func (b *SceneBuilder) indexedText(anchor geometry.Point, vertices []geometry.Te
 // with every attribute. It returns the section and where the draw starts in it.
 func (b *SceneBuilder) label(indices []uint32, material scene.Material) (scene.Layout, int) {
 	target, id := b.target()
+	if id == SymbolMesh && b.borrowedSymbols != nil {
+		b.err = ErrPackingInput // the borrowed SymbolMesh is complete
+		return scene.FullLayout, 0
+	}
 	if b.packedSymbols {
 		packed, fits := b.packedLabel[:0], true
 		for _, vertex := range b.labelVertices {
@@ -857,15 +897,23 @@ func (b *SceneBuilder) finish(allowEmpty bool) (*scene.Scene, error) {
 			sections *sections
 			id       uint64
 		}{{&b.mesh, StableMesh}, {&b.dynamic, DynamicMesh}, {&b.symbols, SymbolMesh}} {
-			if mesh.id == StableMesh && b.borrowed != nil {
+			switch {
+			case mesh.id == StableMesh && b.borrowed != nil:
 				b.result.Meshes = append(b.result.Meshes, *b.borrowed)
-			} else if mesh.sections.Count() > 0 {
-				b.publish(mesh.sections, mesh.id)
+			case mesh.id == SymbolMesh && b.borrowedSymbols != nil:
+				b.result.Meshes = append(b.result.Meshes, *b.borrowedSymbols)
+			case mesh.sections.Count() > 0:
+				first := b.publish(mesh.sections, mesh.id)
+				if mesh.id == SymbolMesh {
+					b.symbolFirst = first
+				}
 			}
 		}
 	}
-	// A borrowed StableMesh passed these checks in the build it comes from.
-	if err := b.result.ValidateExcept(func(mesh *scene.Mesh) bool { return b.borrowed != nil && mesh.ID == StableMesh }); err != nil {
+	// A borrowed mesh passed these checks in the build it comes from.
+	if err := b.result.ValidateExcept(func(mesh *scene.Mesh) bool {
+		return b.borrowed != nil && mesh.ID == StableMesh || b.borrowedSymbols != nil && mesh.ID == SymbolMesh
+	}); err != nil {
 		b.err = err
 		return nil, err
 	}

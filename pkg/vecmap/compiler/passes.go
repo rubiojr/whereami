@@ -1,8 +1,8 @@
 package compiler
 
 import (
-	"fmt"
 	"math"
+	"strconv"
 
 	"github.com/rubiojr/whereami/pkg/vecmap/geometry"
 	"github.com/rubiojr/whereami/pkg/vecmap/glyph"
@@ -91,7 +91,7 @@ type RenderSymbol struct {
 // builder; callers still use Finish for atomic scene publication.
 func (b *SceneBuilder) SymbolLayer(count int, symbolAt func(int) RenderSymbol, atlas uint64, lookup SpriteLookup) int {
 	return b.symbolLayer(count, symbolAt, func(index int, kind scene.Kind, item RenderSymbol) bool {
-		return b.symbolPass(index, kind, item, atlas, lookup)
+		return b.symbolPass(index, -1, kind, item, atlas, lookup)
 	})
 }
 
@@ -119,9 +119,14 @@ func (b *SceneBuilder) symbolLayer(count int, symbolAt func(int) RenderSymbol, e
 	}
 	if cap(b.halos) < count {
 		b.halos = make([]textRange, count)
+		b.slots = make([]int32, count)
 	} else {
 		b.halos = b.halos[:count]
 		clear(b.halos)
+		b.slots = b.slots[:count]
+	}
+	for i := range b.slots {
+		b.slots[i] = -1
 	}
 	labels := 0
 	for _, kind := range [...]scene.Kind{scene.Image, scene.SDFHalo, scene.SDFFill} {
@@ -139,52 +144,83 @@ func (b *SceneBuilder) symbolLayer(count int, symbolAt func(int) RenderSymbol, e
 
 // reserveSymbols makes room for the quads symbolLayer packs for these symbols:
 // one copy of each text, which a halo and its fill share. A missing sprite only
-// leaves room unused until Finish.
+// leaves room unused until Finish. Symbols drawn from a borrowed SymbolMesh
+// pack none.
 func (b *SceneBuilder) reserveSymbols(count int, symbolAt func(int) RenderSymbol) {
 	if b.err != nil || b.closed || symbolAt == nil {
 		return
 	}
-	vertices, indices := 0, 0
+	// Vertices and indices of symbols that pack in SymbolMesh, and of spaced
+	// ones.
+	var room [2][2]int
 	for index := range count {
 		item := symbolAt(index)
+		spaced := 0
+		if item.Symbol.Spaced {
+			spaced = 1
+		} else if b.borrowedSymbols != nil {
+			continue
+		}
+		vertices, indices := &room[spaced][0], &room[spaced][1]
 		if item.Accepted.Icon && item.Symbol.IconName != "" {
 			// One indexed quad; an expanded builder packs its two triangles.
 			if b.indexed {
-				vertices, indices = vertices+4, indices+6
+				*vertices, *indices = *vertices+4, *indices+6
 			} else {
-				vertices += 6
+				*vertices += 6
 			}
 		}
 		if !item.Accepted.Text || item.Layout == nil {
 			continue
 		}
 		if b.indexed {
-			vertices += len(item.Layout.Vertices)
-			indices += len(item.Layout.Indices)
+			*vertices += len(item.Layout.Vertices)
+			*indices += len(item.Layout.Indices)
 		} else {
-			vertices += len(item.Layout.Expanded) / 4
+			*vertices += len(item.Layout.Expanded) / 4
 		}
 	}
+	if b.resident && b.borrowedSymbols == nil && cap(b.planning) == 0 {
+		b.planning = make([]plannedSymbol, 0, count)
+	}
+	var targets [2]*sections
 	class := b.class
-	b.class = symbolClass
-	target, _ := b.target()
+	for spaced, class := range [...]meshClass{symbolClass, dynamicClass} {
+		b.class = class
+		targets[spaced], _ = b.target()
+	}
 	b.class = class
-	if b.packedSymbols {
-		target.packedSymbols.Reserve(vertices, indices)
-	} else {
-		target.full.Reserve(vertices, indices)
+	if targets[0] == targets[1] {
+		// Room is reserved once per mesh.
+		room[0][0], room[0][1], room[1] = room[0][0]+room[1][0], room[0][1]+room[1][1], [2]int{}
+	}
+	for spaced, target := range targets {
+		if room[spaced][0] == 0 {
+			continue
+		}
+		if b.packedSymbols {
+			target.packedSymbols.Reserve(room[spaced][0], room[spaced][1])
+		} else {
+			target.full.Reserve(room[spaced][0], room[spaced][1])
+		}
 	}
 }
 
-func (b *SceneBuilder) symbolPass(index int, kind scene.Kind, item RenderSymbol, atlas uint64, lookup SpriteLookup) bool {
+// symbolPass packs one pass of the symbol at index in its layer, candidate
+// of a FragmentBuilder's fragment or -1.
+func (b *SceneBuilder) symbolPass(index, candidate int, kind scene.Kind, item RenderSymbol, atlas uint64, lookup SpriteLookup) bool {
 	b.class = symbolClass
+	if item.Symbol.Spaced {
+		b.class = dynamicClass // its anchors move with the style zoom
+	}
 	defer func() { b.class = stableClass }()
+	planned := b.planned(index, candidate, kind, item)
 	if kind == scene.Image {
 		if item.Accepted.Icon && item.Symbol.IconName != "" {
-			b.icon(item.Symbol, lookup)
+			b.icon(item.Symbol, lookup, planned)
 		}
 	} else if item.Accepted.Text && item.Layout != nil {
-		return b.text(index, item.Symbol, item.Layout, atlas, kind) && kind == scene.SDFFill
+		return b.text(index, item.Symbol, item.Layout, atlas, kind, planned) && kind == scene.SDFFill
 	}
 	return false
 }
@@ -197,76 +233,103 @@ func (b *SceneBuilder) sprite(lookup SpriteLookup, name string, color style.Colo
 	if !ok {
 		return sprite.Image{}, false
 	}
-	if image.PixelRatio <= 0 || math.IsNaN(image.PixelRatio) || math.IsInf(image.PixelRatio, 0) {
+	if !validRatio(image.PixelRatio) {
 		b.err = ErrPackingInput
 		return sprite.Image{}, false
 	}
 	return image, true
 }
 
-func (b *SceneBuilder) icon(candidate placement.Symbol, lookup SpriteLookup) {
+func validRatio(ratio float64) bool { return ratio > 0 && !math.IsInf(ratio, 0) }
+
+// iconKey writes the texture key of candidate's icon image, its name, tint
+// and opacity as fmt's "icon/%s/%v/%g" would, into a buffer it reuses.
+func (b *SceneBuilder) iconKey(candidate *placement.Symbol) []byte {
+	key := append(b.key[:0], "icon/"...)
+	key = append(key, candidate.IconName...)
+	key = append(key, "/{"...)
+	color := candidate.IconColor
+	for i, channel := range [...]int{color.Red, color.Green, color.Blue, color.Alpha} {
+		if i > 0 {
+			key = append(key, ' ')
+		}
+		key = strconv.AppendInt(key, int64(channel), 10)
+	}
+	key = append(key, "}/"...)
+	key = strconv.AppendFloat(key, candidate.IconOpacity, 'g', -1, 64)
+	b.key = key
+	return key
+}
+
+// icon packs candidate's icon, or with a borrowed SymbolMesh draws the quad
+// planned records. Planning, it records the quad.
+func (b *SceneBuilder) icon(candidate placement.Symbol, lookup SpriteLookup, planned *plannedSymbol) {
 	image, ok := b.sprite(lookup, candidate.IconName, candidate.IconColor, candidate.IconOpacity)
 	if !ok {
 		return
 	}
-	// Size, anchor origin and offset are all proportional to the icon size, so a
-	// resident quad is packed at size one and scaled per draw.
-	size := candidate.IconSize
-	scale, resident := offsetScale(size)
-	if resident = resident && b.resident; resident {
-		size = 1
-	}
-	width, height := float64(image.Width)/image.PixelRatio*size, float64(image.Height)/image.PixelRatio*size
-	x, y := placement.AnchoredOrigin(candidate.IconAnchor, width, height)
-	quad := geometry.TextQuad(x, y, x+width, y+height, 0, 0, 1, 1)
-	key := fmt.Sprintf("icon/%s/%v/%g", candidate.IconName, candidate.IconColor, candidate.IconOpacity)
-	material := scene.Material{Kind: scene.Image, Texture: b.Texture(key, image.Width, image.Height, image.Pixels), Color: [4]float32{1, 1, 1, 1}, MapAligned: !candidate.IconViewportAligned}
+	quad, scale, resident := b.placeIcon(&candidate, image)
+	texture := b.keyedTexture(b.iconKey(&candidate), image.Width, image.Height, image.Pixels)
+	material := scene.Material{Kind: scene.Image, Texture: texture, Color: [4]float32{1, 1, 1, 1}, MapAligned: !candidate.IconViewportAligned}
 	if resident {
 		material.OffsetScale = scale
 	}
-	b.IndexedText(candidate.Anchor, quad[:], []uint32{0, 1, 2, 0, 2, 3},
-		geometry.Point{X: candidate.IconOffset.X * size, Y: candidate.IconOffset.Y * size},
-		placement.RenderedSymbolAngle(candidate.IconLineAngle, candidate.IconRotate, candidate.IconViewportAligned), material)
+	if planned != nil && b.symbolPlan != nil {
+		b.drawPlanned(planned.icon, material)
+		return
+	}
+	corners := geometry.TextQuad(quad.corners[0], quad.corners[1], quad.corners[2], quad.corners[3], 0, 0, 1, 1)
+	section, first := b.indexedText(candidate.Anchor, corners[:], []uint32{0, 1, 2, 0, 2, 3}, quad.offset, quad.angle, material)
+	if planned != nil && b.err == nil {
+		planned.quads.icon, planned.icon = quad, b.packedRange(section, first)
+	}
 }
 
-func (b *SceneBuilder) text(index int, candidate placement.Symbol, layout *glyph.PreparedLayout, atlas uint64, kind scene.Kind) bool {
+// text packs one pass of candidate's text, or with a borrowed SymbolMesh
+// draws the quads planned records. A fill draws its halo's quads. Planning,
+// it records the quads where it packs them.
+func (b *SceneBuilder) text(index int, candidate placement.Symbol, layout *glyph.PreparedLayout, atlas uint64, kind scene.Kind, planned *plannedSymbol) bool {
+	quads, scale, ok := placeText(&candidate, layout)
 	color := candidate.TextColor
 	if kind == scene.SDFHalo {
-		if candidate.HaloWidth <= 0 || candidate.HaloColor.Alpha == 0 {
+		if !quads.halo {
 			return false
 		}
 		color = candidate.HaloColor
 	}
-	offset := geometry.Point{X: candidate.TextOffset.X * candidate.TextSize, Y: candidate.TextOffset.Y * candidate.TextSize}
-	angle := placement.RenderedSymbolAngle(candidate.LineAngle, candidate.TextRotate, candidate.ViewportAligned)
+	if !ok {
+		b.err = ErrPackingInput
+		return false
+	}
 	material := scene.Material{Kind: kind, Texture: atlas, Color: PackedColor(color), FontScale: float32(layout.Scale), HaloWidth: float32(candidate.HaloWidth), HaloBlur: float32(candidate.HaloBlur), MapAligned: !candidate.ViewportAligned}
 	if layout.Unit {
-		scale, ok := offsetScale(layout.Scale)
-		if !ok {
-			b.err = ErrPackingInput
-			return false
-		}
-		// Text offsets are in ems, so they scale with the glyph quads.
-		offset = geometry.Point{X: candidate.TextOffset.X * glyph.EmSize, Y: candidate.TextOffset.Y * glyph.EmSize}
 		material.OffsetScale = scale
 	}
 	if halo := b.halos[index]; kind == scene.SDFFill && halo.count > 0 {
 		b.appendDraw(scene.Draw{Mesh: halo.mesh, First: uint32(halo.first), Count: uint32(halo.count), Material: material, Layout: halo.layout, Base: uint32(halo.base)})
 		return true
 	}
+	if planned != nil && b.symbolPlan != nil {
+		b.drawPlanned(planned.text, material)
+		return true
+	}
 	var section scene.Layout
 	var first int
 	if b.indexed {
-		section, first = b.indexedText(candidate.Anchor, layout.Vertices, layout.Indices, offset, angle, material)
+		section, first = b.indexedText(candidate.Anchor, layout.Vertices, layout.Indices, quads.offset, quads.angle, material)
 	} else {
-		section, first = b.expandedText(candidate.Anchor, layout.Expanded, offset, angle, material)
+		section, first = b.expandedText(candidate.Anchor, layout.Expanded, quads.offset, quads.angle, material)
 	}
-	if kind == scene.SDFHalo && b.err == nil {
-		target, id := b.target()
-		b.halos[index] = textRange{mesh: id, layout: section, first: first, count: target.count(section) - first}
-		if segments := target.topology(section).Segments; len(segments) > 0 {
-			b.halos[index].base = segments[len(segments)-1].Base
-		}
+	if b.err != nil {
+		return true
+	}
+	packed := b.packedRange(section, first)
+	if kind == scene.SDFHalo {
+		_, id := b.target()
+		b.halos[index] = textRange{mesh: id, layout: section, first: first, count: int(packed.count), base: int(packed.base)}
+	}
+	if planned != nil {
+		planned.quads.text, planned.text = quads, packed
 	}
 	return true
 }

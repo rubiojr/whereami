@@ -191,7 +191,7 @@ func (b *FragmentBuilder) StablePlan(compiled *StablePlan) *StablePlan {
 // ReserveSymbols makes room for the icon and text quads that SymbolLayer packs
 // for these symbols, as Reserve does for primitives; labels otherwise arrive one
 // at a time and grow the mesh by doubling. Call once with every symbol of the
-// fragment, after Split, ResidentSymbols and CompactVertices.
+// fragment, after Split, ResidentSymbols, CompactVertices and BorrowSymbols.
 func (b *FragmentBuilder) ReserveSymbols(count int, symbolAt func(int) RenderSymbol) {
 	b.packing.reserveSymbols(count, symbolAt)
 }
@@ -218,7 +218,7 @@ func (b *FragmentBuilder) SymbolLayer(first, count int, symbolAt func(int) Rende
 			source.Part = IconDraw
 		}
 		start := b.begin()
-		label := b.packing.symbolPass(index, kind, item, atlas, lookup)
+		label := b.packing.symbolPass(index, first+index, kind, item, atlas, lookup)
 		b.capture(start, source)
 		return label && len(b.packing.result.Draws) > start
 	})

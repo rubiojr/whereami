@@ -54,8 +54,12 @@ type PrepareOptions struct {
 	// compiler.SymbolMesh and the evaluated icon or text size is a per-draw
 	// Material.OffsetScale. Candidates, text bounds and collision input are
 	// unchanged. Anchors, texts, rotation and em-relative layout still follow the
-	// style zoom, so a layout change replaces the symbol mesh. The backend must
-	// scale vertex offsets by OffsetScale. False preserves the existing output.
+	// style zoom, so a layout change replaces the symbol mesh. Labels spaced along
+	// lines move at every style zoom, so they pack with the zoom-dependent
+	// geometry (compiler.DynamicMesh with ResidentGeometry). With
+	// ResidentGeometry, PrepareSourceReusing borrows its base's symbol mesh when
+	// its quads come out the same. The backend must scale vertex offsets by
+	// OffsetScale. False preserves the existing output.
 	ResidentSymbols bool
 	// ResidentDashes keeps butt-capped, unoffset dashed lines with at most four
 	// dash entries byte-identical across style-zoom changes. They are packed as
@@ -112,8 +116,10 @@ type Prepared struct {
 	base   *StableBase
 	source *Source
 	// lastText is the text of the base's build, which builds lay out again
-	// only where it differs.
-	lastText *laidText
+	// only where it differs, and lastSymbols its SymbolMesh, which builds
+	// borrow if their symbols pack the same quads.
+	lastText    *laidText
+	lastSymbols *symbolBase
 }
 
 // Assets supplies already decoded immutable font maps (which may merge multiple
@@ -170,15 +176,24 @@ type stableOrigin struct {
 	zoom     float64
 	symbols  []Symbol
 	complete []int // orders
+	// symbolPlan is what the build packed in its SymbolMesh.
+	symbolPlan *compiler.SymbolPlan
+}
+
+// symbolBase is a fragment's SymbolMesh and what it was packed from.
+type symbolBase struct {
+	mesh scene.Mesh
+	plan *compiler.SymbolPlan
 }
 
 // StableBase is a built fragment's StableMesh with the plan and inputs it was
 // prepared from; see PrepareSourceReusing. The zero value borrows nothing. It
-// holds the mesh's buffers and the fragment's text and candidates, not the
-// rest of the fragment.
+// holds the buffers of the mesh and of its SymbolMesh, and the fragment's
+// text and candidates, not the rest of the fragment.
 type StableBase struct {
-	mesh   scene.Mesh
-	origin stableOrigin
+	mesh    scene.Mesh
+	symbols *symbolBase
+	origin  stableOrigin
 }
 
 // StableBase returns what PrepareSourceReusing needs to borrow f's
@@ -187,12 +202,19 @@ func (f *Fragment) StableBase() StableBase {
 	if f == nil || f.Scene == nil || f.stable.plan == nil {
 		return StableBase{}
 	}
+	var base StableBase
 	for _, mesh := range f.Scene.Meshes {
-		if mesh.ID == compiler.StableMesh {
-			return StableBase{mesh: mesh, origin: f.stable}
+		switch {
+		case mesh.ID == compiler.StableMesh:
+			base = StableBase{mesh: mesh, origin: f.stable}
+		case mesh.ID == compiler.SymbolMesh && f.stable.symbolPlan != nil:
+			base.symbols = &symbolBase{mesh: mesh, plan: f.stable.symbolPlan}
 		}
 	}
-	return StableBase{}
+	if base.origin.plan == nil {
+		return StableBase{}
+	}
+	return base
 }
 
 // Valid reports whether b has a StableMesh to borrow.
@@ -239,11 +261,13 @@ func PrepareSource(source *Source, layers []style.CompiledLayer, options Prepare
 // they differ it prepares in full, and a build that finds a pattern sprite
 // newly present or missing prepares in full again. Either way it takes the
 // label candidates of a layer from base's where they follow from them; see
-// placement.NewRezoom. base's mesh must stay unmodified.
+// placement.NewRezoom. Its builds borrow base's symbol mesh when their
+// symbols pack the same quads. base's meshes must stay unmodified.
 func PrepareSourceReusing(source *Source, layers []style.CompiledLayer, options PrepareOptions, base StableBase) (*Prepared, error) {
 	p, err := prepareReusing(source, layers, options, base)
 	if p != nil {
-		p.lastText = base.origin.text // text depends on neither source nor layers
+		// Neither depends on source or layers: quads are compared.
+		p.lastText, p.lastSymbols = base.origin.text, base.symbols
 	}
 	return p, err
 }
@@ -530,12 +554,16 @@ func (p *Prepared) build(assets Assets, maximumTextureBytes uint64) (*BuildResul
 	if p.base != nil {
 		packing.Borrow(p.base.mesh, p.base.origin.plan)
 	}
+	symbolAt := func(i int) compiler.RenderSymbol { return p.renderSymbol(i, renderable) }
+	if p.lastSymbols != nil {
+		packing.BorrowSymbols(p.lastSymbols.mesh, p.lastSymbols.plan, len(p.symbols), symbolAt, assets.Sprite)
+	}
 	var atlasID uint64
 	if len(renderable) > 0 {
 		atlasID = packing.GlyphAtlas(atlas)
 	}
 	packing.Reserve(p.primitives)
-	packing.ReserveSymbols(len(p.symbols), func(i int) compiler.RenderSymbol { return p.renderSymbol(i, renderable) })
+	packing.ReserveSymbols(len(p.symbols), symbolAt)
 	p.pack(packing, renderable, atlasID, assets.Sprite)
 	packed, sources, err := packing.Finish()
 	if errors.Is(err, compiler.ErrStableMismatch) && p.base != nil {
@@ -545,7 +573,7 @@ func (p *Prepared) build(assets Assets, maximumTextureBytes uint64) (*BuildResul
 		if err != nil {
 			return nil, err
 		}
-		full.lastText = text // the same candidates
+		full.lastText, full.lastSymbols = text, p.lastSymbols // the same candidates
 		return full.build(assets, maximumTextureBytes)
 	}
 	if err != nil {
@@ -573,6 +601,10 @@ func (p *Prepared) build(assets Assets, maximumTextureBytes uint64) (*BuildResul
 		fragment.stable.plan = packing.StablePlan(p.plan)
 		fragment.stable.text = text
 		fragment.stable.symbols = fragment.Symbols
+		if text != nil || len(renderable) == 0 {
+			// Its layouts are the text's.
+			fragment.stable.symbolPlan = packing.SymbolPlan()
+		}
 	}
 	return &BuildResult{Fragment: fragment, MissingFonts: missing, Limits: p.Limits(), Borrowed: p.base != nil}, nil
 }

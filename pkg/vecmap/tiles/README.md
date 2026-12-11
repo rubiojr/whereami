@@ -155,15 +155,20 @@ tiles take 17% less time; at z12 and z13 few labels are placed at points.
 `PrepareOptions.ResidentSymbols` does the same for icons and text. Quads are packed
 at a base size in `compiler.SymbolMesh` (local ID 3) and the evaluated icon or text
 size travels as `Material.OffsetScale`. Candidates, text bounds and placement
-metrics are those of the default output, so collision is unchanged. The symbol
-mesh stays byte-identical while symbol layout does: a changed text, anchor, atlas
-or em-relative option replaces it, and only it. On the captured Madrid cover it is
-identical in 17 to 20 of 20 tiles per sixteenth step and in none across zoom 10,
-where layers appear. A tile without dashed or offset lines then publishes a
-style-zoom change as new draws with no upload at all. Every Madrid tile has such
-lines, so there the change still uploads one small dynamic mesh per tile. The
-option is independent of `ResidentGeometry`, off by default, and adds a third mesh
-resource to tiles that have all three kinds of geometry.
+metrics are those of the default output, so collision is unchanged. Labels spaced
+along lines move at every style zoom, so they pack with the zoom-dependent
+geometry (`compiler.DynamicMesh` with `ResidentGeometry`). The symbol mesh stays
+byte-identical while the other labels' layout does: a changed text, anchor, atlas
+or em-relative option replaces it, and only it. The option is independent of
+`ResidentGeometry`, off by default, and adds a third mesh resource to tiles that
+have all three kinds of geometry.
+
+With both options, a build from `PrepareSourceReusing` borrows its base's symbol
+mesh when every label in it packs the same quads (see the compiler's "Borrowing
+the symbol mesh"), even when the stable mesh can't be borrowed: it neither packs
+those labels nor uploads them. On real Liberty tiles at z14, 71% of quarter zoom
+steps borrow it, those that keep the glyph atlas, and steps take 12% less time.
+Fragments keep about 1.4% more bytes.
 
 `PrepareOptions.ResidentDashes` removes that third resource for the common case.
 Butt-capped, unoffset dashed lines with at most four dash entries are packed as one

@@ -364,19 +364,37 @@ sprite size, the anchored origin, glyph positions and `icon-offset`/`text-offset
 (icon-size multiples and ems) all scale with it. `SceneBuilder.ResidentSymbols`
 (also on `FragmentBuilder`) therefore packs icons at size one with `icon-size` in
 `Material.OffsetScale`, and packs text whose `glyph.LayoutMesh` is `Unit` at 24
-pixels per em with the layout's scale in `OffsetScale`. Every symbol pass goes to
+pixels per em with the layout's scale in `OffsetScale`. Symbol passes go to
 `SymbolMesh` (scene-local ID 3). Anchors, rotation, atlas coordinates, draw order,
 provenance, `FontScale` and halo paint equal the baked output, and scaled offsets
 equal baked offsets within float32 rounding.
 
-Symbols get their own mesh because their layout does change: texts, anchors along
-lines, em-relative spacing and the glyph atlas follow the style zoom at some steps,
-and that must not replace the much larger stable mesh. The option is independent of
-`Split`; without it symbols stay in `DynamicMesh` or mesh one. An icon size that
+Symbols get their own mesh because their layout does change: texts, em-relative
+spacing and the glyph atlas follow the style zoom at some steps, and that must not
+replace the much larger stable mesh. Labels spaced along lines
+(`placement.Symbol.Spaced`) move at every step, so they pack with the
+zoom-dependent geometry: `DynamicMesh` with `Split`, mesh one without. The option
+is independent of `Split`; without it symbols stay in `DynamicMesh` or mesh one. An icon size that
 float32 cannot carry as a positive finite factor (zero, negative, underflow) keeps
 its baked quad with a zero scale. A `Unit` layout with such a scale is
 `ErrPackingInput`; `glyph.PrepareUnitLayouts` never produces one. The element limit
 bounds the three meshes together.
+
+### Borrowing the symbol mesh
+
+`FragmentBuilder.SymbolPlan` records, after `Finish`, what each symbol in
+`SymbolMesh` was packed from: its layer and anchor, its icon's corners, offset and
+angle, its text layout's mesh, offset and angle, and whether a halo draws first;
+and the ranges its icon and text took: 160 bytes a symbol.
+
+`BorrowSymbols`, called with every symbol before packing, compares a build's
+symbols with a plan in order. If all of them pack the same quads, the build
+publishes the earlier `SymbolMesh` as is and draws each icon and text from its
+range with the new material; otherwise it packs as usual. Sizes, colors, opacity
+and halo paint change draws only, and text laid out again at another size
+compares equal by its unit mesh. The element limit counts the borrowed mesh, and
+validation skips only its contents. A borrowing build's plan holds its own
+layouts, so a chain of builds keeps no earlier text.
 
 ### Borrowing the stable mesh
 

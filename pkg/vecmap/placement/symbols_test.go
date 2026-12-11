@@ -260,3 +260,17 @@ func TestRezoomNeedsTheFeatures(t *testing.T) {
 	_, ok := NewRezoom(layer, 5, 6)
 	assert.True(t, ok)
 }
+
+// Line placement spaces anchors along lines; the others place them where
+// the style zoom doesn't move them.
+func TestSpacedMarksLinePlacement(t *testing.T) {
+	for placement, spaced := range map[string]bool{"point": false, "line-center": false, "line": true} {
+		layer := rezoomLayer()
+		layer.Layout["symbol-placement"] = placement
+		symbols := collectSymbols(t, rezoomFeatures(), layer, SymbolOptions{SourceZoom: 5, Zoom: 5, Limit: 100})
+		require.NotEmpty(t, symbols, placement)
+		for _, symbol := range symbols {
+			assert.Equal(t, spaced, symbol.Spaced, placement)
+		}
+	}
+}
