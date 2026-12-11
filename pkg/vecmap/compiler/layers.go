@@ -40,12 +40,38 @@ type LayerOptions struct {
 	// that leave dashing to the consumer. Other dashed lines keep their baked
 	// geometry. False preserves the existing output.
 	ShaderDashes bool
+	// PlanZooms, with a StablePlanner, are the lowest and highest style zooms
+	// of the compilations whose plans borrow from each other, such as those
+	// view.TileStyleZooms gives. A uniform line layer whose paint hides it at
+	// Zoom, but shows it at a sixteenth step of PlanZooms, packs its stable
+	// batches anyway as Hidden primitives, so the plan doesn't change when the
+	// layer shows. The zero value packs none hidden. At most MaxPlanZooms wide.
+	PlanZooms [2]float64
+}
+
+// MaxPlanZooms bounds the width of LayerOptions.PlanZooms.
+const MaxPlanZooms = 24
+
+func (o LayerOptions) planZoomsValid() bool {
+	if o.PlanZooms == [2]float64{} {
+		return true
+	}
+	_, lowest := o.geometryScale(o.PlanZooms[0])
+	_, highest := o.geometryScale(o.PlanZooms[1])
+	return lowest && highest && o.PlanZooms[0] <= o.PlanZooms[1] && o.PlanZooms[1]-o.PlanZooms[0] <= MaxPlanZooms
+}
+
+// geometryScale is the scale of tile geometry at a style zoom, and whether it
+// is finite and positive.
+func (o LayerOptions) geometryScale(zoom float64) (float64, bool) {
+	scale := math.Exp2(zoom + float64(o.Coarser) - float64(o.SourceZoom))
+	return scale, scale > 0 && !math.IsInf(scale, 0)
 }
 
 func (o LayerOptions) validated() (float64, int, error) {
-	scale := math.Exp2(o.Zoom + float64(o.Coarser) - float64(o.SourceZoom))
-	if scale <= 0 || math.IsNaN(scale) || math.IsInf(scale, 0) || o.TriangleLimit < 0 || o.TriangleLimit > MaxTriangles ||
-		o.Coarser < 0 || o.Coarser > view.MaxCoarser {
+	scale, ok := o.geometryScale(o.Zoom)
+	if !ok || o.TriangleLimit < 0 || o.TriangleLimit > MaxTriangles ||
+		o.Coarser < 0 || o.Coarser > view.MaxCoarser || !o.planZoomsValid() {
 		return 0, 0, ErrOptions
 	}
 	limit := o.TriangleLimit
@@ -59,12 +85,14 @@ func (o LayerOptions) validated() (float64, int, error) {
 type SolidSink func(geometry.Mesh, style.Color) error
 
 // ExtrudedSink consumes an owned width-independent line mesh, its evaluated color
-// and its half width in logical pixels.
-type ExtrudedSink func(geometry.ExtrudedMesh, style.Color, float64) error
+// and its half width in logical pixels, and whether its paint hides it at this
+// zoom; see LayerOptions.PlanZooms.
+type ExtrudedSink func(mesh geometry.ExtrudedMesh, color style.Color, halfWidth float64, hidden bool) error
 
 // DashedSink consumes an owned width-independent dashed line mesh, its evaluated
-// color, its width in logical pixels and in tile units, and its dash pattern.
-type DashedSink func(mesh geometry.DashedMesh, color style.Color, pixels, width float64, pattern geometry.DashPattern) error
+// color, its width in logical pixels and in tile units, its dash pattern, and
+// whether its paint hides it at this zoom.
+type DashedSink func(mesh geometry.DashedMesh, color style.Color, pixels, width float64, pattern geometry.DashPattern, hidden bool) error
 
 // lineSinks routes tessellated lines. A nil extruded or dashed sink keeps those
 // lines baked. With scratch, extruded and dashed meshes borrow its storage
@@ -149,6 +177,9 @@ type lineBatch struct {
 	// borrowed batches are stable and need no paths: the borrowed StableMesh
 	// holds their geometry.
 	borrowed bool
+	// hidden batches are stable, with the paint of another zoom that shows
+	// them; see LayerOptions.PlanZooms.
+	hidden bool
 }
 
 // newLineBatch starts a batch, which needs paths unless it is borrowed.
@@ -307,9 +338,14 @@ func compileLine(features mvt.Features, layer style.CompiledLayer, options Layer
 	if err != nil || sinks.baked == nil {
 		return ErrOptions
 	}
+	// The paint of a uniform line layer is that of every feature.
 	uniform := sinks.plan != nil && uniformLines(layer)
+	var paints [2]linePaint
+	var n int
+	var hidden bool
 	if uniform {
-		if batches, ok := sinks.uniformBatches(layer, featureCount(features), options.Zoom, geometryScale); ok {
+		paints, n, hidden = sinks.uniformPaints(layer, options, geometryScale)
+		if batches, ok := sinks.uniformBatches(layer, featureCount(features), paints[:n], hidden); ok {
 			return emitLines(batches, layer.Order, options.Indexed, limit, sinks)
 		}
 	}
@@ -329,7 +365,9 @@ func compileLine(features mvt.Features, layer style.CompiledLayer, options Layer
 			passed.add(i)
 			count++
 		}
-		paints, n := linePaints(layer, evaluation, geometryScale)
+		if !uniform {
+			paints, n = linePaints(layer, evaluation, geometryScale)
+		}
 		for _, paint := range paints[:n] {
 			paintKey := linePaintKey(paint)
 			batchIndex, exists := indexes[paintKey]
@@ -337,6 +375,7 @@ func compileLine(features mvt.Features, layer style.CompiledLayer, options Layer
 				batchIndex = len(batches)
 				indexes[paintKey] = batchIndex
 				batches = append(batches, sinks.newLineBatch(paint))
+				batches[batchIndex].hidden = hidden
 			}
 			batch := &batches[batchIndex]
 			sinks.plan.add(&batch.features, i)
@@ -413,12 +452,48 @@ func uniformLines(layer style.CompiledLayer) bool {
 	return true
 }
 
-// uniformBatches are the batches of a uniform line layer for a borrowing
-// compilation, without evaluating its features: one evaluation paints them,
-// and they hold the features the reference's filter passed. It fails when the
-// reference has no record of the layer reading as many features, or a batch
-// needs paths.
-func (s lineSinks) uniformBatches(layer style.CompiledLayer, read int, zoom, geometryScale float64) ([]lineBatch, bool) {
+// uniformPaints are the paints of a uniform line layer at options.Zoom. If
+// they draw no stable batch there, but do at a sixteenth step of
+// options.PlanZooms, and only stable ones, they are those of the lowest such
+// step, hidden.
+func (s lineSinks) uniformPaints(layer style.CompiledLayer, options LayerOptions, geometryScale float64) (paints [2]linePaint, n int, hidden bool) {
+	paints, n = linePaints(layer, style.Context{Zoom: options.Zoom}, geometryScale)
+	if s.draws(paints[:n]) || options.PlanZooms == [2]float64{} {
+		return paints, n, false
+	}
+	steps := int((options.PlanZooms[1] - options.PlanZooms[0]) * 16)
+	for step := range steps + 1 {
+		zoom := options.PlanZooms[0] + float64(step)/16
+		scale, _ := options.geometryScale(zoom)
+		shown, m := linePaints(layer, style.Context{Zoom: zoom}, scale)
+		if !s.draws(shown[:m]) {
+			continue
+		}
+		for _, paint := range shown[:m] {
+			if route, _ := s.route(paint); route != extrudedRoute && route != dashedRoute {
+				return paints, n, false
+			}
+		}
+		return shown, m, true
+	}
+	return paints, n, false
+}
+
+// draws reports whether paints draw anything.
+func (s lineSinks) draws(paints []linePaint) bool {
+	for _, paint := range paints {
+		if route, _ := s.route(paint); route != skippedRoute {
+			return true
+		}
+	}
+	return false
+}
+
+// uniformBatches are the batches of paints, those of a uniform line layer, for
+// a borrowing compilation, without evaluating its features: they hold the
+// features the reference's filter passed. It fails when the reference has no
+// record of the layer reading as many features, or a batch needs paths.
+func (s lineSinks) uniformBatches(layer style.CompiledLayer, read int, paints []linePaint, hidden bool) ([]lineBatch, bool) {
 	passed, ok := s.plan.passedBy(layer.Order, read)
 	if !ok {
 		return nil, false
@@ -426,14 +501,13 @@ func (s lineSinks) uniformBatches(layer style.CompiledLayer, read int, zoom, geo
 	if passed.count == 0 {
 		return nil, true
 	}
-	paints, n := linePaints(layer, style.Context{Zoom: zoom}, geometryScale)
-	batches := make([]lineBatch, n)
-	for i, paint := range paints[:n] {
+	batches := make([]lineBatch, len(paints))
+	for i, paint := range paints {
 		if route, _ := s.route(paint); route == bakedRoute {
 			return nil, false // baked lines need the features' paths
 		}
 		batches[i] = s.newLineBatch(paint)
-		batches[i].features = knownFeatures(passed.features)
+		batches[i].features, batches[i].hidden = knownFeatures(passed.features), hidden
 	}
 	return batches, true
 }
@@ -457,7 +531,7 @@ func emitLines(batches []lineBatch, order int, indexed bool, limit int, sinks li
 				mesh, err = sinks.tessellateExtruded(batch.paths, paint, limit, indexed)
 			}
 			if err == nil {
-				err = sinks.extruded(mesh, paint.color, paint.pixels/2)
+				err = sinks.extruded(mesh, paint.color, paint.pixels/2, batch.hidden)
 			}
 			sinks.plan.end()
 			if err != nil {
@@ -473,7 +547,7 @@ func emitLines(batches []lineBatch, order int, indexed bool, limit int, sinks li
 				mesh, err = sinks.tessellateDashed(batch.paths, limit, indexed)
 			}
 			if err == nil {
-				err = sinks.dashed(mesh, paint.color, paint.pixels, paint.width, pattern)
+				err = sinks.dashed(mesh, paint.color, paint.pixels, paint.width, pattern, batch.hidden)
 			}
 			sinks.plan.end()
 			if err != nil {

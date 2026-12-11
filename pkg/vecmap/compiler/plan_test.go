@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"bytes"
+	"math"
 	"testing"
 
 	"github.com/rubiojr/whereami/pkg/vecmap/geometry"
@@ -60,7 +61,10 @@ func planBuild(layers []style.CompiledLayer, sources map[string]mvt.FeatureSlice
 }
 
 // planModes are the packing modes of a planned build.
-type planModes struct{ indexed, compact, packed, short bool }
+type planModes struct {
+	indexed, compact, packed, short bool
+	zooms                           [2]float64 // LayerOptions.PlanZooms
+}
 
 func planBuildModes(layers []style.CompiledLayer, sources map[string]mvt.FeatureSlice, zoom float64, modes planModes, base *plannedBuild, lookup SpriteLookup) (*plannedBuild, error) {
 	indexed := modes.indexed
@@ -69,7 +73,7 @@ func planBuildModes(layers []style.CompiledLayer, sources map[string]mvt.Feature
 		planner = NewStablePlanner(base.plan)
 	}
 	var primitives []Primitive
-	options := LayerOptions{SourceZoom: 9, Zoom: zoom, Indexed: indexed, ExtrudeLines: true, ShaderDashes: true}
+	options := LayerOptions{SourceZoom: 9, Zoom: zoom, Indexed: indexed, ExtrudeLines: true, ShaderDashes: true, PlanZooms: modes.zooms}
 	if err := CompileTilePlanned(layers, sources, options, planner, func(p Primitive) error { primitives = append(primitives, p); return nil }, nil); err != nil {
 		return nil, err
 	}
@@ -278,4 +282,143 @@ func TestBorrowingSkipsTheFeaturesOfUniformLines(t *testing.T) {
 	assert.Equal(t, 6*len(features), reads, "a plan without records reads every layer's features")
 	assert.Equal(t, want, got)
 	require.NotEmpty(t, got)
+}
+
+// hiddenLayers are planLayers with lines that paint hides below zoom 10: one
+// with zero width, a dashed one with zero opacity, and one whose width is
+// too thin to draw.
+func hiddenLayers() ([]style.CompiledLayer, map[string]mvt.FeatureSlice) {
+	layers, sources := planLayers()
+	below := func(hidden, shown any) []any { return []any{"step", []any{"zoom"}, hidden, 10.0, shown} }
+	more := tileLayers("line", "line", "line", "line", "line", "line", "line", "line", "line")[6:]
+	more[0].ID, more[0].Paint = "rails", map[string]any{"line-color": "#202020", "line-width": below(0.0, 3.0)}
+	more[1].ID, more[1].Paint = "tracks", map[string]any{"line-opacity": below(0.0, 1.0), "line-width": 2.0, "line-dasharray": []any{3.0, 1.0}}
+	more[2].ID, more[2].Paint = "hairline", map[string]any{"line-width": below(1e-12, 1.0)}
+	return append(layers, more...), sources
+}
+
+// drawsOf returns the base draws of a layer.
+func drawsOf(build *plannedBuild, order int) int {
+	n := 0
+	for _, source := range build.sources {
+		if source.Layer == order && source.Part == BaseDraw {
+			n++
+		}
+	}
+	return n
+}
+
+func TestHiddenLinesKeepThePlan(t *testing.T) {
+	layers, sources := hiddenLayers()
+	zooms := [2]float64{9, 10.5}
+	for _, modes := range []planModes{{zooms: zooms}, {indexed: true, compact: true, zooms: zooms}, {indexed: true, packed: true, short: true, zooms: zooms}} {
+		full := map[float64]*plannedBuild{}
+		for _, zoom := range []float64{9, 9.9375, 10, 10.5} {
+			build, err := planBuildModes(layers, sources, zoom, modes, nil, dotsLookup(true))
+			require.NoError(t, err)
+			full[zoom] = build
+			for _, hidden := range layers[6:] {
+				if zoom < 10 {
+					assert.Zero(t, drawsOf(build, hidden.Order), "%s hidden at %g", hidden.ID, zoom)
+				} else {
+					assert.NotZero(t, drawsOf(build, hidden.Order), "%s shown at %g", hidden.ID, zoom)
+				}
+			}
+			assert.Equal(t, full[9].stable(), build.stable(), "the same stable mesh at %g", zoom)
+			assert.Equal(t, full[9].plan.runs, build.plan.runs, "and plan at %g", zoom)
+		}
+		// A build borrows from one that hid the lines, and the other way.
+		for _, step := range [][2]float64{{9, 10}, {10, 9}, {9.9375, 10.5}, {10.5, 9}} {
+			got, err := planBuildModes(layers, sources, step[1], modes, full[step[0]], dotsLookup(true))
+			require.NoError(t, err, "%g -> %g", step[0], step[1])
+			want := full[step[1]]
+			require.Equal(t, want.scene.Draws, got.scene.Draws, "%g -> %g", step[0], step[1])
+			require.Equal(t, want.sources, got.sources)
+			require.Equal(t, want.stable(), got.stable())
+		}
+	}
+
+	// Without PlanZooms, or with one where the lines don't show, the plan
+	// changes.
+	for _, zooms := range [][2]float64{{}, {9, 9.9375}} {
+		base, err := planBuildModes(layers, sources, 9, planModes{indexed: true, zooms: zooms}, nil, dotsLookup(true))
+		require.NoError(t, err)
+		_, err = planBuildModes(layers, sources, 10, planModes{indexed: true, zooms: zooms}, base, dotsLookup(true))
+		assert.ErrorIs(t, err, ErrStableMismatch, "zooms %v", zooms)
+	}
+	// Lines that show baked, offset by a gap, aren't packed hidden.
+	gap, _ := hiddenLayers()
+	gap[6].Paint = map[string]any{"line-width": []any{"step", []any{"zoom"}, 0.0, 10.0, 1.0}, "line-gap-width": 2.0}
+	base, err := planBuildModes(gap, sources, 9, planModes{indexed: true, zooms: zooms}, nil, dotsLookup(true))
+	require.NoError(t, err)
+	shown, err := planBuildModes(gap, sources, 10, planModes{indexed: true, zooms: zooms}, nil, dotsLookup(true))
+	require.NoError(t, err)
+	assert.Less(t, len(base.plan.runs), len(full9runs(t, layers, sources, zooms)))
+	assert.Equal(t, len(base.plan.runs), len(shown.plan.runs), "the gap's lines are dynamic")
+	assert.Zero(t, drawsOf(base, gap[6].Order), "and not drawn where the paint hides them")
+	assert.NotZero(t, drawsOf(shown, gap[6].Order))
+
+	for _, zooms := range [][2]float64{{10, 9}, {0, MaxPlanZooms + 1}, {math.NaN(), 1}, {1e300, 1e300}, {-1100, -1090}, {1, math.Inf(1)}} {
+		err := CompileTilePlanned(layers, sources, LayerOptions{SourceZoom: 9, Zoom: 9, ExtrudeLines: true, PlanZooms: zooms}, NewStablePlanner(nil), func(Primitive) error { return nil }, nil)
+		assert.ErrorIs(t, err, ErrOptions, "zooms %v", zooms)
+	}
+}
+
+func full9runs(t *testing.T, layers []style.CompiledLayer, sources map[string]mvt.FeatureSlice, zooms [2]float64) []stableRun {
+	t.Helper()
+	build, err := planBuildModes(layers, sources, 9, planModes{indexed: true, zooms: zooms}, nil, dotsLookup(true))
+	require.NoError(t, err)
+	return build.plan.runs
+}
+
+// A hidden primitive packs its geometry without a draw, in a scene builder too.
+func TestHiddenPrimitivesPackWithoutDraws(t *testing.T) {
+	layers, sources := hiddenLayers()
+	var primitives []Primitive
+	require.NoError(t, CompileTilePlanned(layers, sources, LayerOptions{SourceZoom: 9, Zoom: 9, Indexed: true, ExtrudeLines: true, ShaderDashes: true, PlanZooms: [2]float64{9, 10}},
+		NewStablePlanner(nil), func(p Primitive) error { primitives = append(primitives, p); return nil }, nil))
+	hidden := 0
+	for _, primitive := range primitives {
+		if primitive.Hidden {
+			hidden++
+			assert.Positive(t, primitive.StableRun)
+		}
+	}
+	assert.Equal(t, 3, hidden)
+	b := NewSceneBuilder(true, 0)
+	for _, primitive := range primitives {
+		b.Primitive(planTile, 0, primitive, dotsLookup(true))
+	}
+	packed, err := b.Finish()
+	require.NoError(t, err)
+	all := NewSceneBuilder(true, 0)
+	for _, primitive := range primitives {
+		primitive.Hidden = false
+		all.Primitive(planTile, 0, primitive, dotsLookup(true))
+	}
+	drawn, err := all.Finish()
+	require.NoError(t, err)
+	assert.Equal(t, drawn.Meshes, packed.Meshes)
+	assert.Less(t, len(packed.Draws), len(drawn.Draws))
+	assert.Len(t, b.hidden, len(drawn.Draws)-len(packed.Draws))
+
+	// Nor do its draws merge with a drawn one before it of the same material.
+	var plain Primitive
+	for _, primitive := range primitives {
+		if primitive.LayerID == "plain" {
+			plain = primitive
+		}
+	}
+	copied := plain
+	copied.Hidden = true
+	twice, once := NewSceneBuilder(true, 0), NewSceneBuilder(true, 0)
+	twice.Primitive(planTile, 0, plain, dotsLookup(true))
+	twice.Primitive(planTile, 0, copied, dotsLookup(true))
+	once.Primitive(planTile, 0, plain, dotsLookup(true))
+	both, err := twice.Finish()
+	require.NoError(t, err)
+	alone, err := once.Finish()
+	require.NoError(t, err)
+	assert.Equal(t, alone.Draws, both.Draws)
+	assert.Len(t, twice.hidden, len(alone.Draws))
 }

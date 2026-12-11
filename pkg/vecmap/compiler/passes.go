@@ -54,12 +54,20 @@ func (b *SceneBuilder) primitive(tile view.TileID, wrap int, primitive Primitive
 	if primitive.Dynamic {
 		b.class = dynamicClass
 	}
+	start := len(b.result.Draws)
+	if primitive.Hidden {
+		b.breakDraw = true // its draws, which go, can't merge with one that stays
+	}
 	if primitive.Distances != nil {
 		b.Dashed(primitive.Mesh, primitive.Directions, primitive.Distances, primitive.HalfWidth, primitive.DashUnit, primitive.Dashes, material, clip)
 	} else if primitive.Directions != nil {
 		b.Extruded(primitive.Mesh, primitive.Directions, primitive.HalfWidth, material, clip)
 	} else {
 		b.Geometry(primitive.Mesh, material, clip)
+	}
+	if primitive.Hidden && b.err == nil {
+		b.hidden = append(b.hidden, b.result.Draws[start:]...)
+		b.result.Draws = b.result.Draws[:start]
 	}
 	b.class = stableClass
 	return period

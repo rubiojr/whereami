@@ -274,10 +274,17 @@ func prepareSource(source *Source, layers []style.CompiledLayer, options Prepare
 	for i, layer := range layers {
 		p.orders[i] = layer.Order
 	}
-	err := compiler.CompileTilePlanned(layers, tile.Layers, compiler.LayerOptions{
+	layerOptions := compiler.LayerOptions{
 		SourceZoom: int(options.Tile.Z), Zoom: options.Zoom, Indexed: options.Indexed, TriangleLimit: options.TriangleLimit,
 		ExtrudeLines: options.ResidentGeometry, ShaderDashes: options.ResidentDashes, Coarser: options.Coarser,
-	}, planner, func(primitive compiler.Primitive) error {
+	}
+	if planner != nil {
+		// Lines that show at another style zoom the tile is drawn at pack
+		// hidden, so a preparation at that zoom borrows the stable mesh.
+		lowest, highest := view.TileStyleZooms(options.Tile.Z, options.Coarser)
+		layerOptions.PlanZooms = [2]float64{lowest, highest}
+	}
+	err := compiler.CompileTilePlanned(layers, tile.Layers, layerOptions, planner, func(primitive compiler.Primitive) error {
 		p.primitives = append(p.primitives, primitive)
 		return nil
 	}, func(layer style.CompiledLayer) error {

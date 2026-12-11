@@ -410,6 +410,14 @@ reading its features, unless the layer reads another number of features or a
 paint bakes its lines. In Liberty every line layer qualifies, so a style-zoom
 step no longer evaluates line filters once per feature.
 
+Paint that hides such a layer at one zoom and shows it at another, with a zero
+width or opacity, would change the plan. `LayerOptions.PlanZooms` names the style
+zooms whose compilations borrow from each other. A layer hidden at `Zoom` that
+shows at a sixteenth step of them, with stable batches only, packs those batches
+anyway, with the paint of the lowest such step, as `Primitive.Hidden`: their
+geometry goes into `StableMesh` and the plan records their draws, but the scene
+draws nothing. A zoom that shows the layer then borrows and only adds draws.
+
 Checkpoint **re90** keeps compiler coverage at **100%**, including provenance,
 pass order, boundary-preserving coalescing, precise periods, empty output, draw and
 element limits, failure atomicity and sealed publication.

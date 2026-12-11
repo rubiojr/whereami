@@ -37,9 +37,16 @@ type DrawSource struct {
 type FragmentBuilder struct {
 	packing SceneBuilder
 	sources []DrawSource
-	// runDraws is, per StablePlan run, the draws its primitive made, from
-	// and to an index of the scene's draws; equal when it made none.
-	runDraws [][2]int
+	// runDraws is, per StablePlan run, the draws its primitive made.
+	runDraws []runDraws
+}
+
+// runDraws are a run's draws, from and to an index of the scene's draws, or
+// of the builder's hidden draws for a Hidden primitive; equal when it made
+// none.
+type runDraws struct {
+	from, to int
+	hidden   bool
 }
 
 func NewFragmentBuilder(indexed bool, maximumElements, maximumDraws int) *FragmentBuilder {
@@ -121,13 +128,16 @@ func (b *FragmentBuilder) Primitive(tile view.TileID, primitive Primitive, looku
 		b.packing.err = ErrPackingInput
 		return
 	}
-	start := b.begin()
+	start, hidden := b.begin(), len(b.packing.hidden)
 	period := b.packing.primitive(tile, 0, primitive, lookup)
 	if run := primitive.StableRun; run > 0 && b.packing.err == nil {
 		for len(b.runDraws) < run {
-			b.runDraws = append(b.runDraws, [2]int{})
+			b.runDraws = append(b.runDraws, runDraws{})
 		}
-		b.runDraws[run-1] = [2]int{start, len(b.packing.result.Draws)}
+		b.runDraws[run-1] = runDraws{from: start, to: len(b.packing.result.Draws)}
+		if primitive.Hidden {
+			b.runDraws[run-1] = runDraws{from: hidden, to: len(b.packing.hidden), hidden: true}
+		}
 	}
 	b.capture(start, DrawSource{Layer: primitive.Order, Part: BaseDraw, PatternPeriod: period})
 }
@@ -151,8 +161,8 @@ func (b *FragmentBuilder) Borrow(mesh scene.Mesh, plan *StablePlan) {
 
 // StablePlan completes compiled, the plan of the CompileTilePlanned call whose
 // primitives were packed, with the draw of each run, so a later build can
-// borrow this build's StableMesh. A borrowing build returns its plan. Call
-// after a successful Finish of a split builder.
+// borrow this build's StableMesh and draw what this one hid. A borrowing build
+// returns its plan. Call after a successful Finish of a split builder.
 func (b *FragmentBuilder) StablePlan(compiled *StablePlan) *StablePlan {
 	if b.packing.stablePlan != nil {
 		return b.packing.stablePlan
@@ -161,11 +171,15 @@ func (b *FragmentBuilder) StablePlan(compiled *StablePlan) *StablePlan {
 		return nil
 	}
 	plan := &StablePlan{runs: slices.Clone(compiled.runs), passed: compiled.passed}
-	for i, draws := range b.runDraws {
-		if draws[1] > draws[0] && i < len(plan.runs) {
+	for i, made := range b.runDraws {
+		draws := b.packing.result.Draws
+		if made.hidden {
+			draws = b.packing.hidden
+		}
+		if made.to > made.from && i < len(plan.runs) {
 			run := &plan.runs[i]
-			run.drawn, run.layout, run.from = true, b.packing.result.Draws[draws[0]].Layout, int32(len(plan.draws))
-			for _, published := range b.packing.result.Draws[draws[0]:draws[1]] {
+			run.drawn, run.layout, run.from = true, draws[made.from].Layout, int32(len(plan.draws))
+			for _, published := range draws[made.from:made.to] {
 				plan.draws = append(plan.draws, stableDraw{first: published.First, count: published.Count, base: published.Base})
 			}
 			run.to = int32(len(plan.draws))

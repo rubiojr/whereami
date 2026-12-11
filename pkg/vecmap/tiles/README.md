@@ -129,6 +129,13 @@ finds a pattern sprite newly present or missing prepares and builds in full.
 Output is identical to `PrepareSource` either way. Every sixteenth step of the
 pinned Liberty tile from 8.5 to 9.44, at Coarser 0 and 1, borrows.
 
+Lines that the style hides at the preparation's zoom but shows at another style
+zoom the tile is drawn at (`view.TileStyleZooms`) pack into `StableMesh` anyway,
+undrawn, so preparations on both sides of the threshold borrow. On real Liberty
+tiles, every quarter and sixteenth step of a z14 tile from 14 to 15 borrows, and
+z12 and z13 tiles fall back only where layers start at the next level, or where a
+gap width turns a line into offset lines. Stable meshes are 7-15% larger.
+
 A fragment built with `ResidentGeometry` also keeps its text when its glyph atlas
 holds every glyph: layouts by request, with their meshes, and the atlas. Layouts
 keep the IDs of the glyphs they draw rather than positioned glyphs. A build from

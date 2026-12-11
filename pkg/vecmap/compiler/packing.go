@@ -53,6 +53,9 @@ type SceneBuilder struct {
 	// stablePlan the plan its draws come from; see FragmentBuilder.Borrow.
 	borrowed   *scene.Mesh
 	stablePlan *StablePlan
+	// hidden are the draws of Hidden primitives, which the scene doesn't
+	// draw. publish moves them as it does the scene's.
+	hidden []scene.Draw
 	// labelVertices holds one label's transformed vertices until they are
 	// packed, and packedLabel them quantized with PackedSymbols.
 	labelVertices []scene.Vertex
@@ -417,9 +420,11 @@ func (b *SceneBuilder) publish(s *sections, id uint64) {
 	if !b.indexed {
 		return
 	}
-	for i := range b.result.Draws {
-		if draw := &b.result.Draws[i]; draw.Mesh == id {
-			draw.First += first[draw.Layout]
+	for _, draws := range [][]scene.Draw{b.result.Draws, b.hidden} {
+		for i := range draws {
+			if draw := &draws[i]; draw.Mesh == id {
+				draw.First += first[draw.Layout]
+			}
 		}
 	}
 }
@@ -812,7 +817,7 @@ func (b *SceneBuilder) draw(target *sections, id uint64, layout scene.Layout, fi
 
 func (b *SceneBuilder) appendDraw(draw scene.Draw) {
 	if b.breakDraw {
-		if len(b.result.Draws) >= b.drawLimit {
+		if b.drawLimit > 0 && len(b.result.Draws) >= b.drawLimit { // a SceneBuilder has none
 			b.err = geometry.ErrGeometryLimit
 			return
 		}
@@ -897,6 +902,9 @@ func (b *SceneBuilder) borrowDraw(primitive Primitive, material scene.Material, 
 			return
 		}
 		material.MapAligned, material.OffsetScale = true, float32(primitive.HalfWidth)
+	}
+	if primitive.Hidden {
+		return
 	}
 	for _, draw := range b.stablePlan.draws[run.from:run.to] {
 		b.appendDraw(scene.Draw{Mesh: StableMesh, First: draw.first, Count: draw.count, Material: material, Clip: clip, Layout: run.layout, Base: draw.base})

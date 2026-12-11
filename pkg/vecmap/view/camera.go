@@ -58,7 +58,7 @@ func NewCamera(center Coordinate, zoom, bearing, width, height float64) Camera {
 		Width:       width,
 		Height:      height,
 		MinimumZoom: 0,
-		MaximumZoom: 20,
+		MaximumZoom: maximumCameraZoom,
 	}.normalized()
 }
 
@@ -136,14 +136,14 @@ func (c Camera) normalized() Camera {
 
 func (c Camera) normalizedZoomLimits() Camera {
 	if c.MinimumZoom == 0 && c.MaximumZoom == 0 {
-		c.MaximumZoom = 20
+		c.MaximumZoom = maximumCameraZoom
 	}
 	if !isFinite(c.MinimumZoom) || c.MinimumZoom < 0 {
 		c.MinimumZoom = 0
 	}
-	c.MinimumZoom = math.Min(c.MinimumZoom, 20)
-	if !isFinite(c.MaximumZoom) || c.MaximumZoom > 20 {
-		c.MaximumZoom = 20
+	c.MinimumZoom = math.Min(c.MinimumZoom, maximumCameraZoom)
+	if !isFinite(c.MaximumZoom) || c.MaximumZoom > maximumCameraZoom {
+		c.MaximumZoom = maximumCameraZoom
 	}
 	if c.MaximumZoom < c.MinimumZoom {
 		c.MaximumZoom = c.MinimumZoom

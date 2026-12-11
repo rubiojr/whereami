@@ -170,6 +170,27 @@ func TestReuseStableFallsBackWhenStableGeometryChanges(t *testing.T) {
 	}
 }
 
+// Lines the paint hides at one style zoom of the tile (3 to 4 at z3), and
+// shows at another, pack undrawn: preparations on both sides borrow.
+func TestReuseStableBorrowsAcrossLinesThePaintHides(t *testing.T) {
+	for name, test := range map[string]struct {
+		layer string
+		want  []bool
+	}{
+		"width":          {layer: `{"id":"rails","type":"line","source-layer":"roads","paint":{"line-color":"#222222","line-width":["step",["zoom"],0,3.5,2]}}`, want: []bool{false, true, true, true, true}},
+		"dashed opacity": {layer: `{"id":"tracks","type":"line","source-layer":"roads","paint":{"line-opacity":["step",["zoom"],0,3.5,1],"line-width":2,"line-dasharray":[2,1]}}`, want: []bool{false, true, true, true, true}},
+		// Beyond the zooms the tile is drawn at, nothing is packed hidden.
+		"beyond the tile": {layer: `{"id":"late","type":"line","source-layer":"roads","paint":{"line-color":"#222222","line-width":["step",["zoom"],0,4.25,2]}}`, want: []bool{false, true, true, true, false}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, indexed := range []bool{false, true} {
+				borrowed := requireReuseMatchesFull(t, residentPBF(), styleWith(t, test.layer), residentOptions(indexed, true, true), []float64{3, 3.5, 3.25, 4, 4.5}, constantAssets())
+				assert.Equal(t, test.want, borrowed, "indexed %t", indexed)
+			}
+		})
+	}
+}
+
 func TestReuseStableNeedsTheSameInputs(t *testing.T) {
 	layers := residentStyle(t)
 	options := residentOptions(true, true, true)

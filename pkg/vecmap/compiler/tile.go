@@ -42,6 +42,9 @@ type Primitive struct {
 	// StableRun, from CompileTilePlanned, is 1 + the index of the StablePlan run
 	// of a primitive packed into StableMesh, and zero for other primitives.
 	StableRun int
+	// Hidden geometry is packed but not drawn: its paint, that of another
+	// zoom, shows it there but not here. See LayerOptions.PlanZooms.
+	Hidden bool
 	// borrowed marks a placeholder for geometry of that shape already in a
 	// borrowed StableMesh; Mesh, Directions and Distances are empty.
 	borrowed shape
@@ -130,8 +133,8 @@ func (a *tileAssembly) layer(layer style.CompiledLayer, features mvt.Features, o
 		lines.baked = func(mesh geometry.Mesh, color style.Color) error {
 			return a.append(Primitive{Order: layer.Order, LayerID: layer.ID, Mesh: mesh, Color: color, Dynamic: true}, false)
 		}
-		lines.extruded = func(mesh geometry.ExtrudedMesh, color style.Color, halfWidth float64) error {
-			primitive := Primitive{Order: layer.Order, LayerID: layer.ID, Color: color, HalfWidth: halfWidth}
+		lines.extruded = func(mesh geometry.ExtrudedMesh, color style.Color, halfWidth float64, hidden bool) error {
+			primitive := Primitive{Order: layer.Order, LayerID: layer.ID, Color: color, HalfWidth: halfWidth, Hidden: hidden}
 			if borrowing {
 				primitive.borrowed = extrudedShape
 				return a.append(primitive, false)
@@ -145,8 +148,8 @@ func (a *tileAssembly) layer(layer style.CompiledLayer, features mvt.Features, o
 		}
 	}
 	if options.ShaderDashes {
-		lines.dashed = func(mesh geometry.DashedMesh, color style.Color, pixels, width float64, pattern geometry.DashPattern) error {
-			primitive := Primitive{Order: layer.Order, LayerID: layer.ID, Color: color, HalfWidth: pixels / 2, Dashes: pattern, DashUnit: width}
+		lines.dashed = func(mesh geometry.DashedMesh, color style.Color, pixels, width float64, pattern geometry.DashPattern, hidden bool) error {
+			primitive := Primitive{Order: layer.Order, LayerID: layer.ID, Color: color, HalfWidth: pixels / 2, Dashes: pattern, DashUnit: width, Hidden: hidden}
 			if borrowing {
 				primitive.borrowed = dashedShape
 				return a.append(primitive, false)

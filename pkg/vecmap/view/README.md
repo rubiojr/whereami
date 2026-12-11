@@ -28,6 +28,9 @@ same `tiles.PrepareOptions.Coarser` and the style zoom of `StyleZoomAt`, which
 lies `coarser` levels below the camera zoom. Above camera zoom 14 plus `coarser`
 the tiles are the same as without the option and only the style zoom differs.
 Below camera zoom `coarser` the style zoom stays at zero.
+`TileStyleZooms(z, coarser)` gives the style zooms of the cameras whose cover
+selects tiles of zoom `z`: `z` to `z+1`, and from zoom 14, up to that of camera
+zoom 20.
 
 `TilesNear(camera, tiles, margin)` keeps the tiles within `margin` logical pixels
 of the viewport, in their order. The producer uses it to compose less than it
