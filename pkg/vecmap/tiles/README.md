@@ -146,6 +146,12 @@ layers, so this holds even when the stable mesh can't be borrowed. On real Liber
 tiles at z14, quarter style zoom steps build 31% faster, and fragments charge 21%
 more bytes.
 
+A preparation from `PrepareSourceReusing` also takes the label candidates of a
+symbol layer from the base's where `placement.NewRezoom` allows, if the base kept
+all of them. It then reads none of the layer's features: in Liberty, that holds for
+every layer not placed along lines. On real Liberty tiles, quarter zoom steps of z14
+tiles take 17% less time; at z12 and z13 few labels are placed at points.
+
 `PrepareOptions.ResidentSymbols` does the same for icons and text. Quads are packed
 at a base size in `compiler.SymbolMesh` (local ID 3) and the evaluated icon or text
 size travels as `Material.OffsetScale`. Candidates, text bounds and placement

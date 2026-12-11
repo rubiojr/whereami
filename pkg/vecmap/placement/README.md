@@ -93,6 +93,14 @@ Noto Sans Regular fallback. Spacing converts style pixels to source-tile units;
 rotation, keep-upright, alignment, padding and overlap/optional flags retain their
 previous values. These are evaluated candidates, not collision acceptance results.
 
+`NewRezoom(layer, from, to)` tells whether a layer's candidates at zoom `to` follow
+from those at `from` without the features, and `Rezoom.Apply` turns one into the
+other: it evaluates once the values that read the zoom. It refuses a layer placed
+along lines, whose anchors follow the zoom; a filter that reads the zoom; a value
+that reads both the zoom and features; and text, icons, fonts, placement or
+keep-upright that differ between the two zooms. Every Liberty layer not placed
+along lines qualifies.
+
 Vecmap's legacy renderer uses a single value adapter at the sink. It allocates no
 intermediate candidate slice and copies no maps/string payloads. Other consumers
 can retain `placement.Symbol` directly. SDF eligibility and atlas-dependent quads

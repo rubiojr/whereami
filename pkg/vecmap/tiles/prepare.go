@@ -165,11 +165,17 @@ type stableOrigin struct {
 	layers  []style.CompiledLayer
 	options PrepareOptions // without Zoom
 	text    *laidText      // what the build laid out
+	// zoom is the style zoom of the preparation, and symbols the fragment's,
+	// whose candidates are all those of the symbol layers in complete.
+	zoom     float64
+	symbols  []Symbol
+	complete []int // orders
 }
 
 // StableBase is a built fragment's StableMesh with the plan and inputs it was
 // prepared from; see PrepareSourceReusing. The zero value borrows nothing. It
-// holds the mesh's buffers, not the rest of the fragment.
+// holds the mesh's buffers and the fragment's text and candidates, not the
+// rest of the fragment.
 type StableBase struct {
 	mesh   scene.Mesh
 	origin stableOrigin
@@ -222,7 +228,7 @@ func PrepareSource(source *Source, layers []style.CompiledLayer, options Prepare
 	if options.ResidentGeometry {
 		planner = compiler.NewStablePlanner(nil)
 	}
-	return prepareSource(source, layers, options, planner)
+	return prepareSource(source, layers, options, planner, nil)
 }
 
 // PrepareSourceReusing is PrepareSource, with identical output, that borrows
@@ -231,8 +237,9 @@ func PrepareSource(source *Source, layers []style.CompiledLayer, options Prepare
 // extruded and shader-dashed lines) comes out the same at the new zoom. It
 // then evaluates the style but doesn't tessellate or pack those batches. If
 // they differ it prepares in full, and a build that finds a pattern sprite
-// newly present or missing prepares in full again. base's mesh must stay
-// unmodified.
+// newly present or missing prepares in full again. Either way it takes the
+// label candidates of a layer from base's where they follow from them; see
+// placement.NewRezoom. base's mesh must stay unmodified.
 func PrepareSourceReusing(source *Source, layers []style.CompiledLayer, options PrepareOptions, base StableBase) (*Prepared, error) {
 	p, err := prepareReusing(source, layers, options, base)
 	if p != nil {
@@ -245,9 +252,10 @@ func prepareReusing(source *Source, layers []style.CompiledLayer, options Prepar
 	if !base.matches(source, layers, options) {
 		return PrepareSource(source, layers, options)
 	}
-	p, err := prepareSource(source, layers, options, compiler.NewStablePlanner(base.origin.plan))
+	p, err := prepareSource(source, layers, options, compiler.NewStablePlanner(base.origin.plan), &base.origin)
 	if err != nil {
-		return PrepareSource(source, layers, options) // a different batch, or an error the full path reports
+		// A different batch, or an error the full path reports.
+		return prepareSource(source, layers, options, compiler.NewStablePlanner(nil), &base.origin)
 	}
 	p.base, p.source = &base, source
 	return p, nil
@@ -257,7 +265,10 @@ func prepareReusing(source *Source, layers []style.CompiledLayer, options Prepar
 // a pattern sprite newly present or missing; see BuildResult.Borrowed.
 func (p *Prepared) Borrowed() bool { return p != nil && p.base != nil }
 
-func prepareSource(source *Source, layers []style.CompiledLayer, options PrepareOptions, planner *compiler.StablePlanner) (*Prepared, error) {
+// prepareSource prepares source, taking the candidates of symbol layers from
+// those of last, prepared from the same source and layers, where they follow
+// from them.
+func prepareSource(source *Source, layers []style.CompiledLayer, options PrepareOptions, planner *compiler.StablePlanner, last *stableOrigin) (*Prepared, error) {
 	requested := options // before defaults, as callers pass them again
 	if err := options.validate(layers); err != nil {
 		return nil, err
@@ -292,14 +303,14 @@ func prepareSource(source *Source, layers []style.CompiledLayer, options Prepare
 		return nil
 	})
 	if err == nil {
-		err = p.prepareSymbols(tile, symbolLayers)
+		err = p.prepareSymbols(tile, symbolLayers, last)
 	}
 	if err != nil {
 		return nil, err
 	}
 	if planner != nil {
 		p.plan = planner.Plan()
-		p.origin = stableOrigin{source: source.id, layers: layers, options: requested}
+		p.origin = stableOrigin{source: source.id, layers: layers, options: requested, zoom: options.Zoom, complete: p.origin.complete}
 		p.origin.options.Zoom = 0
 	}
 	p.valid = true
@@ -334,8 +345,10 @@ func (o PrepareOptions) validate(layers []style.CompiledLayer) error {
 // Layers are evaluated from the last, which placement accepts first, up to
 // twice the limit; earlier ones are left out. A layer that loses candidates
 // is recorded in Limits under its ID, with how many of those evaluated it
-// lost: one layer's evaluation also stops at placement.MaxSymbols.
-func (p *Prepared) prepareSymbols(tile *mvt.Tile, layers []style.CompiledLayer) error {
+// lost: one layer's evaluation also stops at placement.MaxSymbols. A layer
+// whose candidates follow from all of last's (see placement.NewRezoom) takes
+// them from there.
+func (p *Prepared) prepareSymbols(tile *mvt.Tile, layers []style.CompiledLayer, last *stableOrigin) error {
 	limit := p.options.CandidateLimit
 	byLayer := make([][]placement.Symbol, len(layers))
 	stopped := make([]bool, len(layers)) // evaluation stopped at MaxSymbols
@@ -347,6 +360,11 @@ func (p *Prepared) prepareSymbols(tile *mvt.Tile, layers []style.CompiledLayer) 
 			break
 		}
 		layer := layers[i]
+		if candidates, ok := last.candidates(layer, p.options.Zoom); ok {
+			byLayer[i], counts[i] = candidates, len(candidates)
+			evaluated += counts[i]
+			continue
+		}
 		err := placement.PrepareSymbols(tile.Layers[layer.SourceLayer], layer,
 			placement.SymbolOptions{SourceZoom: p.options.Tile.Z, Zoom: p.options.Zoom, Coarser: p.options.Coarser, Limit: placement.MaxSymbols},
 			func(symbol placement.Symbol) error { byLayer[i] = append(byLayer[i], symbol); return nil })
@@ -370,6 +388,8 @@ func (p *Prepared) prepareSymbols(tile *mvt.Tile, layers []style.CompiledLayer) 
 			}
 			p.limits = append(slices.Clip(p.limits), mvt.LayerLimits{Name: layer.ID, LimitSummary: mvt.LimitSummary{
 				Skipped: counts[i] - share, LastFeatureIndex: -1, Last: placement.ErrSymbolLimit}})
+		} else {
+			p.origin.complete = append(p.origin.complete, layer.Order)
 		}
 		total += len(byLayer[i])
 	}
@@ -378,6 +398,26 @@ func (p *Prepared) prepareSymbols(tile *mvt.Tile, layers []style.CompiledLayer) 
 		p.symbols = append(p.symbols, candidates...)
 	}
 	return nil
+}
+
+// candidates returns the candidates of layer at zoom, from those o's
+// preparation evaluated for it, if they follow from them.
+func (o *stableOrigin) candidates(layer style.CompiledLayer, zoom float64) ([]placement.Symbol, bool) {
+	if o == nil || !slices.Contains(o.complete, layer.Order) {
+		return nil, false
+	}
+	rezoom, ok := placement.NewRezoom(layer, o.zoom, zoom)
+	if !ok {
+		return nil, false
+	}
+	first := sort.Search(len(o.symbols), func(i int) bool { return o.symbols[i].Candidate.Order >= layer.Order })
+	end := sort.Search(len(o.symbols), func(i int) bool { return o.symbols[i].Candidate.Order > layer.Order })
+	candidates := make([]placement.Symbol, end-first)
+	for i, symbol := range o.symbols[first:end] {
+		candidates[i] = symbol.Candidate
+		rezoom.Apply(&candidates[i])
+	}
+	return candidates, true
 }
 
 // fairShares divides limit among layers with counts candidates: each keeps
@@ -532,6 +572,7 @@ func (p *Prepared) build(assets Assets, maximumTextureBytes uint64) (*BuildResul
 		fragment.stable = p.origin
 		fragment.stable.plan = packing.StablePlan(p.plan)
 		fragment.stable.text = text
+		fragment.stable.symbols = fragment.Symbols
 	}
 	return &BuildResult{Fragment: fragment, MissingFonts: missing, Limits: p.Limits(), Borrowed: p.base != nil}, nil
 }

@@ -3,6 +3,7 @@ package placement
 import (
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
@@ -140,4 +141,122 @@ func TestPrepareSymbolsBudgetsAndSinkErrors(t *testing.T) {
 	err = PrepareSymbols(features, layer, SymbolOptions{Limit: MaxSymbols + 100}, func(Symbol) error { calls++; return nil })
 	assert.ErrorIs(t, err, ErrSymbolLimit)
 	assert.Equal(t, MaxSymbols, calls)
+}
+
+// byZoom steps from a value below zoom 6 to another from there.
+func byZoom(below, from any) []any { return []any{"step", []any{"zoom"}, below, 6.0, from} }
+
+// rezoomFeatures are points, a polygon and a line, whose properties name
+// their text and icon.
+func rezoomFeatures() mvt.FeatureSlice {
+	return mvt.FeatureSlice{
+		{GeometryType: mvt.PointType, Properties: mvt.Properties{"name": "a", "class": "bus"}, Points: []geometry.Point{{X: 1}, {X: 2, Y: 3}}},
+		{GeometryType: mvt.PointType, Properties: mvt.Properties{"name": "skip"}, Points: []geometry.Point{{X: 4}}},
+		{GeometryType: mvt.PolygonType, Properties: mvt.Properties{"name": "b", "class": "rail"}, Polygons: []mvt.Polygon{{Exterior: []geometry.Point{{}, {X: 10}, {X: 10, Y: 10}, {}}}}},
+		{GeometryType: mvt.LineStringType, Properties: mvt.Properties{"name": "c", "rank": 7.0}, Lines: [][]geometry.Point{{{X: 1}, {X: 9, Y: 4}}}},
+	}
+}
+
+// rezoomLayer reads features only in its filter, text and icon, and the zoom
+// in every value symbolFields sets.
+func rezoomLayer() style.CompiledLayer {
+	return style.CompiledLayer{Order: 3, ID: "labels", Filter: []any{"!=", []any{"get", "name"}, "skip"},
+		Layout: map[string]any{
+			"text-field": "{name}", "icon-image": "{class}-11", "text-font": []any{"Test"}, "symbol-placement": "point",
+			"text-transform": "uppercase", "text-keep-upright": false,
+			"symbol-sort-key": byZoom(1.0, 2.0), "text-allow-overlap": byZoom(false, true), "icon-allow-overlap": byZoom(false, true),
+			"text-optional": byZoom(false, true), "icon-optional": byZoom(false, true),
+			"text-padding": byZoom(3.0, 4.0), "icon-padding": byZoom(5.0, 6.0),
+			"text-size":           []any{"interpolate", []any{"linear"}, []any{"zoom"}, 4.0, 10.0, 8.0, 20.0},
+			"text-letter-spacing": byZoom(0.1, 0.2), "text-line-height": byZoom(1.0, 1.5), "text-max-width": byZoom(8.0, 12.0),
+			"text-anchor": byZoom("left", "right"), "text-justify": byZoom("left", "right"),
+			"text-offset": byZoom([]any{1.0, 2.0}, []any{3.0, 4.0}), "text-rotate": byZoom(10.0, 20.0),
+			"icon-size": byZoom(1.0, 2.0), "icon-anchor": byZoom("top", "bottom"),
+			"icon-offset": byZoom([]any{5.0, 6.0}, []any{7.0, 8.0}), "icon-rotate": byZoom(30.0, 40.0),
+			"text-rotation-alignment": byZoom("viewport", "map"), "icon-rotation-alignment": byZoom("map", "viewport"),
+		},
+		Paint: map[string]any{
+			"text-color": byZoom("#ff0000", "#00ff00"), "text-opacity": byZoom(1.0, 0.5),
+			"text-halo-color": byZoom("#000000", "#ffffff"), "text-halo-width": byZoom(1.0, 2.0), "text-halo-blur": byZoom(0.5, 1.0),
+			"icon-color": byZoom("#0000ff", "#ffff00"), "icon-opacity": byZoom(1.0, 0.25),
+		}}
+}
+
+func TestRezoomMatchesEvaluation(t *testing.T) {
+	options := func(zoom float64) SymbolOptions {
+		return SymbolOptions{SourceZoom: 5, Zoom: zoom, Coarser: 1, Limit: 100}
+	}
+	for _, placement := range []string{"point", "line-center"} {
+		layer := rezoomLayer()
+		layer.Layout["symbol-placement"] = byZoom(placement, placement)
+		changed := len(symbolFields)
+		if placement == "line-center" {
+			// A value that reads features only stays the candidate's.
+			layer.Layout["symbol-sort-key"] = []any{"get", "rank"}
+			changed--
+		}
+		for _, step := range [][2]float64{{5, 6}, {6, 5}, {6, 7.5}, {4.5, 5.5}} {
+			from := collectSymbols(t, rezoomFeatures(), layer, options(step[0]))
+			want := collectSymbols(t, rezoomFeatures(), layer, options(step[1]))
+			require.NotEmpty(t, want)
+			if placement == "line-center" {
+				assert.Equal(t, 7.0, want[0].SortKey)
+			}
+			r, ok := NewRezoom(layer, step[0], step[1])
+			require.True(t, ok, "%s %v", placement, step)
+			got := slices.Clone(from)
+			for i := range got {
+				r.Apply(&got[i])
+			}
+			assert.Equal(t, want, got, "%s %v", placement, step)
+			if step == [2]float64{5, 6} {
+				assert.Len(t, r.changed, changed, "every field that reads the zoom changes")
+				assert.NotEqual(t, from, want)
+			}
+			if step == [2]float64{6, 7.5} {
+				assert.Len(t, r.changed, 1, "only the text size")
+			}
+		}
+	}
+}
+
+func TestRezoomNeedsTheFeatures(t *testing.T) {
+	for name, test := range map[string]struct {
+		change func(style.CompiledLayer)
+		from   float64
+	}{
+		"the filter reads the zoom": {change: func(l style.CompiledLayer) {}, from: -1},
+		"anchors follow the zoom":   {change: func(l style.CompiledLayer) { l.Layout["symbol-placement"] = "line" }},
+		"placement reads features":  {change: func(l style.CompiledLayer) { l.Layout["symbol-placement"] = []any{"get", "placement"} }},
+		"placement changes":         {change: func(l style.CompiledLayer) { l.Layout["symbol-placement"] = byZoom("point", "line-center") }},
+		"text changes":              {change: func(l style.CompiledLayer) { l.Layout["text-field"] = byZoom("{name}", "{class}") }},
+		"text reads zoom and features": {change: func(l style.CompiledLayer) {
+			l.Layout["text-field"] = []any{"step", []any{"zoom"}, []any{"get", "name"}, 9.0, "x"}
+		}},
+		"case changes":                   {change: func(l style.CompiledLayer) { l.Layout["text-transform"] = byZoom("none", "lowercase") }},
+		"icon changes":                   {change: func(l style.CompiledLayer) { l.Layout["icon-image"] = byZoom("{class}-11", "") }},
+		"fonts change":                   {change: func(l style.CompiledLayer) { l.Layout["text-font"] = byZoom([]any{"Test"}, []any{"Other"}) }},
+		"upright text changes":           {change: func(l style.CompiledLayer) { l.Layout["text-keep-upright"] = byZoom(true, false) }},
+		"upright icons change":           {change: func(l style.CompiledLayer) { l.Layout["icon-keep-upright"] = byZoom(true, false) }},
+		"a value reads zoom and feature": {change: func(l style.CompiledLayer) { l.Layout["text-size"] = []any{"*", []any{"zoom"}, []any{"get", "rank"}} }},
+		"its other part reads features":  {change: func(l style.CompiledLayer) { l.Paint["text-color"] = []any{"get", "color"} }},
+		"paint shadows layout": {change: func(l style.CompiledLayer) {
+			l.Layout["text-max-width"], l.Paint["text-max-width"] = 10.0, []any{"*", []any{"zoom"}, []any{"get", "rank"}}
+		}},
+	} {
+		layer := rezoomLayer()
+		from := 5.0
+		if test.from < 0 {
+			layer.Filter = []any{">=", []any{"zoom"}, 3.0}
+		}
+		test.change(layer)
+		_, ok := NewRezoom(layer, from, 6)
+		assert.False(t, ok, name)
+	}
+	// Properties that read the zoom but evaluate the same at both zooms.
+	layer := rezoomLayer()
+	layer.Layout["text-field"] = byZoom("{name}", "{name}")
+	layer.Layout["text-keep-upright"] = []any{"step", []any{"zoom"}, true, 9.0, false}
+	_, ok := NewRezoom(layer, 5, 6)
+	assert.True(t, ok)
 }

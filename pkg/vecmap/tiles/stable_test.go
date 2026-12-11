@@ -2,6 +2,7 @@ package tiles
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 
@@ -271,4 +272,63 @@ func count(values []bool) int {
 		}
 	}
 	return n
+}
+
+// TestCandidatesFollowFromTheLastPreparation marks the candidates of a base
+// to tell which a preparation takes from it: those of point layers the base
+// evaluated in full.
+func TestCandidatesFollowFromTheLastPreparation(t *testing.T) {
+	layers, err := style.Parse([]byte(`{"version":8,"layers":[
+		{"id":"land","type":"fill","source-layer":"land","paint":{"fill-color":"#203040"}},
+		{"id":"water","type":"fill","source-layer":"land","paint":{"fill-color":"#0000ff","fill-opacity":["step",["zoom"],1,3.75,0]}},
+		{"id":"names","type":"symbol","source-layer":"roads","layout":{"text-field":"R","text-font":["Test"],"symbol-placement":"line"}},
+		{"id":"late","type":"symbol","source-layer":"labels","minzoom":3.25,"layout":{"text-field":"L","text-font":["Test"]}},
+		{"id":"labels","type":"symbol","source-layer":"labels",
+		 "layout":{"text-field":"A","text-font":["Test"],"text-size":["step",["zoom"],12,3.25,14,3.75,12]}}
+	]}`))
+	require.NoError(t, err)
+	options := residentOptions(true, true, true)
+	zooms := []float64{3, 3.5, 4, 3.5}
+	requireReuseMatchesFull(t, residentPBF(), layers, options, zooms, constantAssets())
+
+	source, err := Decode(residentPBF(), true)
+	require.NoError(t, err)
+	borrowed := map[float64]bool{}
+	reusing := func(base StableBase, zoom float64, candidateLimit int) map[string]string {
+		o := options
+		o.Zoom, o.CandidateLimit = zoom, candidateLimit
+		p, err := PrepareSourceReusing(source, layers, o, base)
+		require.NoError(t, err)
+		borrowed[zoom] = p.Borrowed()
+		texts := map[string]string{}
+		for _, candidate := range p.symbols {
+			texts[candidate.LayerID] = candidate.Text
+		}
+		return texts
+	}
+	marked := func(zoom float64, candidateLimit int) StableBase {
+		o := options
+		o.Zoom, o.CandidateLimit = zoom, candidateLimit
+		p, err := PrepareSource(source, layers, o)
+		require.NoError(t, err)
+		built, err := p.BuildOwned(prepareAssets(), 1<<30)
+		require.NoError(t, err)
+		base := built.Fragment.StableBase()
+		base.origin.symbols = slices.Clone(base.origin.symbols)
+		for i := range base.origin.symbols {
+			base.origin.symbols[i].Candidate.Text = "base"
+		}
+		return base
+	}
+	assert.Equal(t, map[string]string{"names": "R", "late": "L", "labels": "base"}, reusing(marked(3, 0), 3.5, 0),
+		"line labels are placed again, and the late layer is new")
+	assert.Equal(t, map[string]string{"names": "R", "late": "base", "labels": "base"}, reusing(marked(3.5, 0), 4, 0),
+		"even when the water's mesh changes")
+	assert.Equal(t, map[float64]bool{3.5: true, 4: false}, borrowed)
+	// Past the limit, the line labels lose their candidates: the base has
+	// all of the others only.
+	trimmed := marked(3.5, 2)
+	assert.Equal(t, []int{layers[3].Order, layers[4].Order}, trimmed.origin.complete)
+	assert.Equal(t, map[string]string{"late": "base", "labels": "base"}, reusing(trimmed, 4, 2))
+	assert.Equal(t, map[string]string{"names": "R", "late": "L", "labels": "A"}, reusing(StableBase{}, 4, 0))
 }
